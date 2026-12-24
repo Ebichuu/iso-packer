@@ -4336,6 +4336,29 @@ def cloud_iso_matches(cfg: Dict, target: str, expected_size: int) -> tuple[Optio
     return True, ""
 
 
+# One ISO uploads at a time, so an upload that can never be confirmed must not hold
+# up the rest forever. In memory on purpose: a restart starts the wait again.
+CD2_UPLOAD_UNCONFIRMED_LIMIT_SECONDS = 1800
+cd2_upload_unconfirmed_since: Dict[tuple, float] = {}
+
+
+def cd2_upload_unconfirmed_key(source: str, item: Dict) -> tuple:
+    return source, str((item.get("cd2_upload_claim") or {}).get("generation") or "")
+
+
+def cd2_upload_unconfirmed_too_long(source: str, item: Dict) -> bool:
+    since = cd2_upload_unconfirmed_since.setdefault(cd2_upload_unconfirmed_key(source, item), time.time())
+    return time.time() - since >= CD2_UPLOAD_UNCONFIRMED_LIMIT_SECONDS
+
+
+def give_up_cd2_upload_wait(source: str, item: Dict, reason: str) -> str:
+    cd2_upload_unconfirmed_since.pop(cd2_upload_unconfirmed_key(source, item), None)
+    item.pop("cd2_finish_retry_at", None)
+    minutes = CD2_UPLOAD_UNCONFIRMED_LIMIT_SECONDS // 60
+    fail_cd2_upload_item(item, "cd2_upload_missing", f"{reason}，等了 {minutes} 分钟仍无法确认，本机 ISO 和源目录已保留，请人工核对", now())
+    return f"上传无法确认，先处理后面的任务: {item.get('target') or source}（{reason}）"
+
+
 def check_waiting_cd2_uploads(cfg: Dict, upload_map: Dict, cd2_status: Optional[Dict]) -> None:
     now_value = now()
     connected = bool((cd2_status or {}).get("connected"))
@@ -4346,6 +4369,9 @@ def check_waiting_cd2_uploads(cfg: Dict, upload_map: Dict, cd2_status: Optional[
     finished = []
     with lock:
         items = state.get("items", {})
+        waiting = {cd2_upload_unconfirmed_key(key, item) for key, item in items.items() if item.get("status") == "waiting_cd2_upload"}
+        for stale in set(cd2_upload_unconfirmed_since) - waiting:
+            del cd2_upload_unconfirmed_since[stale]
         for key, item in items.items():
             if item.get("status") != "waiting_cd2_upload":
                 continue
@@ -4372,6 +4398,7 @@ def check_waiting_cd2_uploads(cfg: Dict, upload_map: Dict, cd2_status: Optional[
                 finished.append((key, claim.get("generation"), evidence))
                 continue
             if not connected:
+                cd2_upload_unconfirmed_since.pop(cd2_upload_unconfirmed_key(key, item), None)
                 item["error"] = f"等待上传完成：{wait_error}"
                 continue
             if cd2_status.get("upload_queue_complete") is False:
@@ -4386,6 +4413,8 @@ def check_waiting_cd2_uploads(cfg: Dict, upload_map: Dict, cd2_status: Optional[
                 not cd2_upload_claim_accepts(item, key, upload, cfg) or claim.get("upload_key") != upload.get("key")
             ):
                 item["error"] = "CloudDrive2 显示已传完，但无法确认是这次的 ISO，先保留本机文件"
+                if cd2_upload_unconfirmed_too_long(key, item):
+                    log_messages.append(give_up_cd2_upload_wait(key, item, "CloudDrive2 显示已传完，但无法确认是这次的 ISO"))
                 continue
             if upload and cd2_upload_done(upload):
                 finished.append((key, claim.get("generation"), dict(upload, evidence_source="queue")))
@@ -4396,6 +4425,7 @@ def check_waiting_cd2_uploads(cfg: Dict, upload_map: Dict, cd2_status: Optional[
                 log_messages.append(f"CD2 上传失败: {item.get('target') or key}")
                 continue
             if upload:
+                cd2_upload_unconfirmed_since.pop(cd2_upload_unconfirmed_key(key, item), None)
                 item["cd2_upload"] = upload
                 item["cd2_upload_seen_at"] = item.get("cd2_upload_seen_at") or now_value
                 clear_failure(item)
@@ -4404,6 +4434,8 @@ def check_waiting_cd2_uploads(cfg: Dict, upload_map: Dict, cd2_status: Optional[
                 if item.get("failure_code") in {"cd2_upload_stalled", "cd2_upload_missing"}:
                     clear_failure(item)
                 item["error"] = "等待上传完成：CloudDrive2 列表里暂时没看到这个上传，稍后重试"
+                if cd2_upload_unconfirmed_too_long(key, item):
+                    log_messages.append(give_up_cd2_upload_wait(key, item, "CloudDrive2 列表里没有这个上传"))
         save_state_locked()
     for key, generation, upload in finished:
         with lock:
@@ -4419,8 +4451,12 @@ def check_waiting_cd2_uploads(cfg: Dict, upload_map: Dict, cd2_status: Optional[
                 continue
             if matched is None:
                 # Each check refreshes the cloud dir, so do not repeat it every scan.
+                if not item.get("cd2_finish_retry_at"):
+                    cd2_upload_unconfirmed_since.pop(cd2_upload_unconfirmed_key(key, item), None)
                 item["cd2_finish_retry_at"] = time.time() + 300
                 item["error"] = f"CloudDrive2 显示已传完，但{message}，5 分钟后再查"
+                if cd2_upload_unconfirmed_too_long(key, item):
+                    log_messages.append(give_up_cd2_upload_wait(key, item, f"CloudDrive2 显示已传完，但{message}"))
             elif not matched:
                 item["cd2_upload"] = upload
                 fail_cd2_upload_item(item, "cd2_upload_failed", message, now())

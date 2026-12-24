@@ -537,6 +537,57 @@ class UploadQueueDuplicateAndFreshnessTests(unittest.TestCase):
                 self.assertTrue(source.exists() and target.exists())
                 self.assertEqual(self.data["items"][str(source)]["status"], "transfer_failed")
 
+    def _waiting_item(self, **claim):
+        target = self.root / "cloud" / "mkiso" / "Movie.iso"
+        item = {"status": "waiting_cd2_upload", "target": str(target), "delete_source_pending": True, "cd2_upload_claim": {
+            "generation": "g1", "binding": app.upload_control_binding(self.cfg), "source": "/watch/Movie",
+            "target": app.normalize_upload_path(str(target)), "expected_size": 10, "excluded_keys": [], **claim}}
+        self.data["items"]["/watch/Movie"] = item
+        return item
+
+    def _check_at(self, clock, uploads=(), connected=True):
+        status = {"connected": connected, "checked_at": f"t{clock}", "upload_queue_complete": True, "uploads": list(uploads)}
+        with patch.object(app.time, "time", return_value=1_000_000.0 + clock):
+            app.check_waiting_cd2_uploads(self.cfg, {entry["path"]: entry for entry in uploads}, status)
+
+    def test_upload_gone_from_the_queue_stops_blocking_the_next_disc(self):
+        item = self._waiting_item()
+        self._check_at(0)
+        self._check_at(1799)
+        self.assertEqual(item["status"], "waiting_cd2_upload")
+        self.assertTrue(app.previous_upload_pending(self.cfg))
+        self._check_at(1800)
+        self.assertEqual((item["status"], item["failure_code"]), ("transfer_failed", "cd2_upload_missing"))
+        self.assertTrue(item["delete_source_pending"])
+        self.assertIsNone(app.previous_upload_pending(self.cfg))
+        # "Recheck" gets the full wait again.
+        app.reset_task_for_recheck("/watch/Movie", self.cfg)
+        self._check_at(1900)
+        self.assertEqual(item["status"], "waiting_cd2_upload")
+
+    def test_missing_upload_wait_restarts_when_seen_again_or_disconnected(self):
+        active = {"key": "k1", "path": "/115/mkiso/Movie.iso", "status": "Transfer", "status_enum": "3", "current": 3, "total": 10}
+        for middle in ({"uploads": [active]}, {"connected": False}):
+            with self.subTest(middle=middle):
+                item = self._waiting_item()
+                self._check_at(0)
+                self._check_at(1000, **middle)
+                self._check_at(2000)
+                self.assertEqual(item["status"], "waiting_cd2_upload")
+                self._check_at(3800)
+                self.assertEqual(item["status"], "transfer_failed")
+
+    def test_finish_that_cannot_be_confirmed_stops_waiting(self):
+        done = {"key": "k1", "path": "/115/mkiso/Movie.iso", "status": "Finish", "status_enum": "5", "current": 10, "total": 10}
+        for claim in ({}, {"upload_key": "k1"}):
+            with self.subTest(claim=claim), patch.object(app, "cloud_iso_matches", return_value=(None, "网盘目录里还没看到这个 ISO")):
+                item = self._waiting_item(**claim)
+                for clock in range(0, 1800, 300):
+                    self._check_at(clock, [done])
+                    self.assertEqual(item["status"], "waiting_cd2_upload")
+                self._check_at(1800, [done])
+                self.assertEqual((item["status"], item["failure_code"]), ("transfer_failed", "cd2_upload_missing"))
+
 
 if __name__ == "__main__":
     unittest.main()
