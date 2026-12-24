@@ -143,7 +143,7 @@ class AntiBanUploadTests(unittest.TestCase):
     def test_nas_and_own_file_changes_do_not_trigger_cloud_refresh(self):
         self.cfg["cd2_refresh_enabled"] = True
         with patch.object(app.threading, "Timer", ImmediateTimer), \
-             patch.object(app, "scan_once") as scan, patch.object(app, "refresh_cd2_directory") as refresh, \
+             patch.object(app, "request_scan") as scan, patch.object(app, "refresh_cd2_directory") as refresh, \
              patch.object(app, "recheck_waiting_cd2_uploads") as recheck:
             for path in ("/115/nas/Other.iso", "/115/mkiso/Movie.iso"):
                 app.schedule_cd2_push_recheck(self.cfg, {"type": "FILE_SYSTEM_CHANGE", "path": path})
