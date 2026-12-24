@@ -6601,6 +6601,19 @@ def _process_item(source: Path, cfg: Dict, ignore_cd2_tasks: bool = False) -> No
                         for entry in existing_uploads:
                             existing_upload = pick_preferred_cd2_upload(existing_upload, entry)
                         cd2_upload_already_done = bool(not has_active_upload and existing_upload and cd2_upload_done(existing_upload))
+                        if cd2_upload_already_done:
+                            # Queue records have no time, so a failed one next to a finished one
+                            # may be the newer. Nothing is deleted until the cloud copy is checked.
+                            if any(cd2_upload_failed(entry) for entry in existing_uploads):
+                                problem = "CloudDrive2 里这个文件同时有上传完成和上传失败的记录"
+                            else:
+                                matched, reason = cloud_iso_matches(cfg, str(existing_target), target.stat().st_size)
+                                problem = "" if matched else reason
+                            if problem:
+                                message = f"上传目录已有同名 ISO，但不能确认网盘上的文件完整（{problem}），本机 ISO 和源目录已保留，请核对后重试: {existing_target}"
+                                record_transfer_failure(source, target, source_size, now(), "target_exists", message)
+                                log(message)
+                                return
                     else:
                         cd2_upload_already_done = False
                     try:

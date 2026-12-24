@@ -512,6 +512,31 @@ class UploadQueueDuplicateAndFreshnessTests(unittest.TestCase):
         self.assertEqual(self.data["items"][str(source)]["status"], "transfer_done")
         self.assertFalse(target.exists())
 
+    def test_process_item_keeps_files_when_a_failed_upload_sits_next_to_an_old_finish(self):
+        remote_path = "/115/mkiso/Film.2026.iso"
+        finish = {"key": "k1", "path": remote_path, "status": "Finish", "status_enum": "5", "current": 32, "total": 32}
+        error = {"key": "k2", "path": remote_path, "status": "Error", "status_enum": "9", "current": 2, "total": 32}
+        self.cfg["delete_source_after_success"] = True
+        response = ({remote_path: finish}, {"connected": True, "upload_queue_complete": True, "uploads": [finish, error]})
+        with patch.object(app, "cloud_iso_matches", return_value=(True, "")):
+            source, target, existing, _ = self._run_process_item_with_existing_target([response])
+        item = self.data["items"][str(source)]
+        self.assertTrue(source.exists() and target.exists() and existing.exists())
+        self.assertEqual((item["status"], item.get("failure_code")), ("transfer_failed", "target_exists"))
+
+    def test_process_item_checks_the_cloud_copy_before_deleting_anything(self):
+        remote_path = "/115/mkiso/Film.2026.iso"
+        finish = {"key": "k1", "path": remote_path, "status": "Finish", "status_enum": "5", "current": 32, "total": 32}
+        self.cfg["delete_source_after_success"] = True
+        response = ({remote_path: finish}, {"connected": True, "upload_queue_complete": True, "uploads": [finish]})
+        for index, result in enumerate([(False, "大小不一致"), (None, "没能刷新网盘目录")]):
+            with self.subTest(result=result), patch.object(app, "cloud_iso_matches", return_value=result) as check:
+                self.cfg["watch_dir"] = str(self.root / f"watch{index}")
+                source, target, _existing, _ = self._run_process_item_with_existing_target([response])
+                check.assert_called_once()
+                self.assertTrue(source.exists() and target.exists())
+                self.assertEqual(self.data["items"][str(source)]["status"], "transfer_failed")
+
 
 if __name__ == "__main__":
     unittest.main()
