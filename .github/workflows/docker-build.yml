@@ -68,10 +68,7 @@ jobs:
         run: |
           version=$(tr -d '[:space:]' < v2.0/iso-packer/VERSION)
           revision=$(git rev-parse HEAD)
-          printf 'IMAGE_VERSION=%s
-REVISION=%s
-SHORT_SHA=%s
-' "$version" "$revision" "${revision:0:12}" >> "$GITHUB_OUTPUT"
+          printf 'IMAGE_VERSION=%s\nREVISION=%s\nSHORT_SHA=%s\n' "$version" "$revision" "${revision:0:12}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3

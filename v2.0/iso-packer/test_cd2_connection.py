@@ -320,5 +320,198 @@ class PathMappingTests(unittest.TestCase):
         self.assertEqual(app.cd2_pull_dest_dir_from_cfg(cfg), "/115/watch")
 
 
+class UploadQueueDuplicateAndFreshnessTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.data = {"items": {}, "active": None, "events": [], "cd2": {}}
+        self.cfg = copy.deepcopy(app.DEFAULT_CONFIG)
+        self.cfg.update({
+            "enabled": True,
+            "watch_dir": str(self.root / "watch"),
+            "output_dir": str(self.root / "output"),
+            "cd2_transfer_enabled": True,
+            "cd2_require_mount": False,
+            "cd2_upload_schedule_enabled": False,
+            "cd2_mount_root": str(self.root / "cloud"),
+            "cd2_target_dir": str(self.root / "cloud" / "mkiso"),
+            "cd2_path_aliases": [{"local": str(self.root / "cloud"), "remote": "/115"}],
+            "delete_source_after_success": False,
+        })
+        for name, value in {
+            "state": self.data,
+            "_process_config": self.cfg,
+            "save_state_locked": lambda: None,
+            "log": lambda *_: None,
+        }.items():
+            self.stack.enter_context(patch.object(app, name, value))
+
+    def _raw_upload(self, key, status, enum_value, current=0, total=10, path="/115/mkiso/Movie.iso", error=""):
+        return SimpleNamespace(
+            key=key, destPath=path, status=status, statusEnum=enum_value,
+            transferedBytes=current, size=total, errorMessage=error,
+        )
+
+    def test_duplicate_path_prefers_active_upload_over_stale_error_or_finish_in_any_order(self):
+        for stale_status, stale_enum in (("Error", 9), ("Finish", 5)):
+            for reverse in (False, True):
+                with self.subTest(stale=stale_status, reverse=reverse):
+                    active = self._raw_upload("k-new", "Transfer", 3, current=4, total=10)
+                    stale = self._raw_upload("k-old", stale_status, stale_enum, current=10 if stale_enum == 5 else 0, total=10, error="old err")
+                    pages = [SimpleNamespace(uploadFiles=[active]), SimpleNamespace(uploadFiles=[stale])]
+                    if reverse:
+                        pages.reverse()
+                    status = {"uploads": []}
+                    upload_map = app.attach_cd2_upload_pages(status, pages)
+                    self.assertEqual(len(status["uploads"]), 2)
+                    chosen = upload_map["/115/mkiso/Movie.iso"]
+                    self.assertEqual(chosen["key"], "k-new")
+                    self.assertEqual(chosen["status_enum"], "3")
+
+    def test_waiting_upload_ignores_excluded_old_error_and_tracks_reupload(self):
+        target = self.root / "cloud" / "mkiso" / "Movie.iso"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"x" * 10)
+        source_key = "/watch/Movie"
+        binding = app.upload_control_binding(self.cfg)
+        item = {
+            "status": "waiting_cd2_upload",
+            "target": str(target),
+            "cd2_upload_claim": {
+                "generation": "g2",
+                "binding": binding,
+                "source": source_key,
+                "target": app.normalize_upload_path(str(target)),
+                "expected_size": 10,
+                "excluded_keys": ["k-old-err"],
+            },
+        }
+        self.data["items"][source_key] = item
+        old_err = {"key": "k-old-err", "path": "/115/mkiso/Movie.iso", "status": "Error", "status_enum": "9", "current": 0, "total": 10, "error": "old"}
+        new_active = {"key": "k-new", "path": "/115/mkiso/Movie.iso", "status": "Transfer", "status_enum": "3", "current": 3, "total": 10, "error": ""}
+        new_done = {"key": "k-new", "path": "/115/mkiso/Movie.iso", "status": "Finish", "status_enum": "5", "current": 10, "total": 10, "error": ""}
+
+        # Before the re-upload appears, an excluded old Error must not fail the new task.
+        app.check_waiting_cd2_uploads(
+            self.cfg,
+            {"/115/mkiso/Movie.iso": old_err},
+            {"connected": True, "checked_at": "t1", "upload_queue_complete": True, "uploads": [old_err]},
+        )
+        self.assertEqual(item["status"], "waiting_cd2_upload")
+
+        # When both old Error and new Transfer exist, the new upload is bound and tracked.
+        app.check_waiting_cd2_uploads(
+            self.cfg,
+            {"/115/mkiso/Movie.iso": old_err},
+            {"connected": True, "checked_at": "t2", "upload_queue_complete": True, "uploads": [new_active, old_err]},
+        )
+        self.assertEqual(item["status"], "waiting_cd2_upload")
+        self.assertEqual(item["cd2_upload_claim"].get("upload_key"), "k-new")
+
+        # When the bound upload finishes while old Error remains, it completes cleanly.
+        app.check_waiting_cd2_uploads(
+            self.cfg,
+            {"/115/mkiso/Movie.iso": old_err},
+            {"connected": True, "checked_at": "t3", "upload_queue_complete": True, "uploads": [old_err, new_done]},
+        )
+        self.assertEqual(item["status"], "transfer_done")
+
+    def test_waiting_upload_fails_when_bound_reupload_errors_despite_old_finish(self):
+        target = self.root / "cloud" / "mkiso" / "Movie.iso"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"x" * 10)
+        source_key = "/watch/Movie"
+        binding = app.upload_control_binding(self.cfg)
+        item = {
+            "status": "waiting_cd2_upload",
+            "target": str(target),
+            "cd2_upload_claim": {
+                "generation": "g2",
+                "binding": binding,
+                "source": source_key,
+                "target": app.normalize_upload_path(str(target)),
+                "expected_size": 10,
+                "excluded_keys": ["k-old-fin"],
+                "upload_key": "k-new-err",
+            },
+        }
+        self.data["items"][source_key] = item
+        old_fin = {"key": "k-old-fin", "path": "/115/mkiso/Movie.iso", "status": "Finish", "status_enum": "5", "current": 10, "total": 10, "error": ""}
+        new_err = {"key": "k-new-err", "path": "/115/mkiso/Movie.iso", "status": "Error", "status_enum": "9", "current": 2, "total": 10, "error": "disk full"}
+
+        app.check_waiting_cd2_uploads(
+            self.cfg,
+            {"/115/mkiso/Movie.iso": old_fin},
+            {"connected": True, "checked_at": "t1", "upload_queue_complete": True, "uploads": [old_fin, new_err]},
+        )
+        self.assertEqual(item["status"], "transfer_failed")
+        self.assertEqual(item.get("failure_code"), "cd2_upload_failed")
+
+    def _run_process_item_with_existing_target(self, responses):
+        output_dir = Path(self.cfg["output_dir"])
+        cd2_dir = Path(self.cfg["cd2_target_dir"])
+        source = Path(self.cfg["watch_dir"]) / "Film.2026"
+        (source / "BDMV" / "STREAM").mkdir(parents=True)
+        (source / "BDMV" / "index.bdmv").write_bytes(b"idx")
+        (source / "BDMV" / "MovieObject.bdmv").write_bytes(b"obj")
+        (source / "BDMV" / "STREAM" / "00000.m2ts").write_bytes(b"video-data")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        cd2_dir.mkdir(parents=True, exist_ok=True)
+        iso_bytes = b"valid-iso-content-padding-32byte"
+        target = output_dir / f"{source.name}.iso"
+        existing_target = cd2_dir / target.name
+        target.write_bytes(iso_bytes)
+        existing_target.write_bytes(iso_bytes)
+        app.record_output_provenance(source, target)
+
+        calls = []
+
+        def fake_fetch(_cfg):
+            idx = min(len(calls), len(responses) - 1)
+            calls.append(idx)
+            return responses[idx]
+
+        with patch.object(app, "fetch_cd2_uploads", side_effect=fake_fetch), \
+             patch.object(app, "check_waiting_cd2_uploads"), \
+             patch.object(app, "source_readiness_blocker", return_value=(None, None, None)), \
+             patch.object(app, "validate_iso", return_value=True), \
+             patch.object(app, "transfer_iso_to_mount", side_effect=AssertionError("should reuse existing target")):
+            app._process_item(source, self.cfg)
+        return source, target, existing_target, len(calls)
+
+    def test_process_item_refreshes_upload_queue_before_assuming_existing_iso_done(self):
+        target_name = "Film.2026.iso"
+        remote_path = f"/115/mkiso/{target_name}"
+        old_finish = {"key": "k1", "path": remote_path, "status": "Finish", "status_enum": "5", "current": 32, "total": 32}
+        now_uploading = {"key": "k2", "path": remote_path, "status": "Transfer", "status_enum": "3", "current": 5, "total": 32}
+
+        # Pre-pack snapshot saw Finish, but fresh post-pack check sees an active upload: must wait and keep local ISO.
+        source, target, _existing, fetch_count = self._run_process_item_with_existing_target([
+            ({remote_path: old_finish}, {"connected": True, "upload_queue_complete": True, "uploads": [old_finish]}),
+            ({remote_path: now_uploading}, {"connected": True, "upload_queue_complete": True, "uploads": [old_finish, now_uploading]}),
+        ])
+        self.assertEqual(fetch_count, 2)
+        self.assertEqual(self.data["items"][str(source)]["status"], "waiting_cd2_upload")
+        self.assertTrue(target.exists())
+
+    def test_process_item_uses_fresh_finish_after_packing(self):
+        target_name = "Film.2026.iso"
+        remote_path = f"/115/mkiso/{target_name}"
+        was_uploading = {"key": "k1", "path": remote_path, "status": "Transfer", "status_enum": "3", "current": 5, "total": 32}
+        now_finish = {"key": "k1", "path": remote_path, "status": "Finish", "status_enum": "5", "current": 32, "total": 32}
+
+        # Pre-pack snapshot saw Transfer, fresh post-pack check sees Finish: completes and removes local duplicate.
+        source, target, _existing, fetch_count = self._run_process_item_with_existing_target([
+            ({remote_path: was_uploading}, {"connected": True, "upload_queue_complete": True, "uploads": [was_uploading]}),
+            ({remote_path: now_finish}, {"connected": True, "upload_queue_complete": True, "uploads": [now_finish]}),
+        ])
+        self.assertEqual(fetch_count, 2)
+        self.assertEqual(self.data["items"][str(source)]["status"], "transfer_done")
+        self.assertFalse(target.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

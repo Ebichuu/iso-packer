@@ -3871,13 +3871,116 @@ def build_cd2_upload_info(upload) -> Dict:
     return info
 
 
+def cd2_upload_entry_rank(upload: Optional[Dict]) -> int:
+    """Prefer active uploads over completed or failed records for the same path."""
+    if not upload:
+        return -1
+    if cd2_upload_has_nonterminal_status(upload):
+        return 3
+    if not cd2_upload_control_is_terminal(upload) and not cd2_upload_done(upload) and not cd2_upload_failed(upload):
+        return 2
+    if cd2_upload_done(upload):
+        return 1
+    return 0
+
+
+def pick_preferred_cd2_upload(existing: Optional[Dict], candidate: Optional[Dict]) -> Optional[Dict]:
+    if not existing:
+        return candidate
+    if not candidate:
+        return existing
+    existing_rank = cd2_upload_entry_rank(existing)
+    candidate_rank = cd2_upload_entry_rank(candidate)
+    if candidate_rank != existing_rank:
+        return candidate if candidate_rank > existing_rank else existing
+    return candidate
+
+
+def find_uploads_for_path(
+    upload_map: Dict,
+    path,
+    cfg: Optional[Dict] = None,
+    cd2_status: Optional[Dict] = None,
+) -> list[Dict]:
+    path_text = str(path or "")
+    if not is_strict_iso_path(path_text):
+        return []
+    lookup_keys = {key.casefold() for key in upload_lookup_keys(path_text, cfg)}
+    if not lookup_keys:
+        return []
+    matches = []
+    seen_markers = set()
+    for candidate in (cd2_status or {}).get("uploads") or []:
+        if not isinstance(candidate, dict):
+            continue
+        candidate_path = normalize_upload_path(candidate.get("path") or "")
+        if not is_strict_iso_path(candidate_path) or candidate_path.casefold() not in lookup_keys:
+            continue
+        marker = (
+            str(candidate.get("key") or ""),
+            candidate_path.casefold(),
+            str(candidate.get("status_enum") or ""),
+            str(candidate.get("status") or ""),
+            int(candidate.get("current") or 0),
+            int(candidate.get("total") or 0),
+        )
+        if marker not in seen_markers:
+            seen_markers.add(marker)
+            matches.append(candidate)
+    if not matches:
+        single = find_upload_for_path(upload_map, path, cfg)
+        if single:
+            matches.append(single)
+    return matches
+
+
+def find_upload_for_waiting_item(
+    item: Dict,
+    source: str,
+    upload_map: Dict,
+    cfg: Dict,
+    cd2_status: Optional[Dict] = None,
+) -> Optional[Dict]:
+    target = item.get("target") or ""
+    candidates = find_uploads_for_path(upload_map, target, cfg, cd2_status)
+    if not candidates:
+        return None
+    claim = item.get("cd2_upload_claim") or {}
+    if claim:
+        accepted = [entry for entry in candidates if cd2_upload_claim_accepts(item, source, entry, cfg)]
+        if accepted:
+            best = None
+            for entry in accepted:
+                best = pick_preferred_cd2_upload(best, entry)
+            return best
+        excluded = set(claim.get("excluded_keys") or [])
+        if excluded:
+            unexcluded = [
+                entry for entry in candidates
+                if not (str(entry.get("key") or "") and str(entry.get("key") or "") in excluded)
+            ]
+            if not unexcluded:
+                return None
+            candidates = unexcluded
+        bound_key = str(claim.get("upload_key") or "")
+        if bound_key:
+            bound = [entry for entry in candidates if str(entry.get("key") or "") == bound_key]
+            if bound:
+                candidates = bound
+    best = None
+    for entry in candidates:
+        best = pick_preferred_cd2_upload(best, entry)
+    return best
+
+
 def attach_cd2_upload_entries(status: Dict, result) -> Dict:
     upload_map = {}
     for upload in getattr(result, "uploadFiles", []) or []:
         info = build_cd2_upload_info(upload)
         if not is_strict_iso_path(info["path"]):
             continue
-        upload_map[normalize_upload_path(info["path"])] = info
+        path_key = normalize_upload_path(info["path"])
+        upload_map[path_key] = pick_preferred_cd2_upload(upload_map.get(path_key), info)
         status["uploads"].append(info)
     return upload_map
 
@@ -3920,7 +4023,8 @@ def fetch_cd2_upload_pages(client) -> tuple[list, bool, Optional[str]]:
 def attach_cd2_upload_pages(status: Dict, pages: list) -> Dict:
     upload_map = {}
     for result in pages:
-        upload_map.update(attach_cd2_upload_entries(status, result))
+        for path_key, info in attach_cd2_upload_entries(status, result).items():
+            upload_map[path_key] = pick_preferred_cd2_upload(upload_map.get(path_key), info)
     return upload_map
 
 
@@ -4031,7 +4135,11 @@ def attach_cached_cd2_uploads(cfg: Dict, items: Dict, active: Optional[Dict], up
     enriched = {}
     for key, item in (items or {}).items():
         copy = dict(item or {})
-        upload = find_upload_for_path(upload_map, copy.get("target") or "", cfg)
+        upload = (
+            find_upload_for_waiting_item(copy, key, upload_map, cfg, cd2_status)
+            if copy.get("cd2_upload_claim")
+            else find_upload_for_path(upload_map, copy.get("target") or "", cfg)
+        )
         if upload:
             copy["cd2_upload"] = upload
             if copy.get("cd2_control_kind") == "upload":
@@ -4241,7 +4349,11 @@ def check_waiting_cd2_uploads(cfg: Dict, upload_map: Dict, cd2_status: Optional[
         for key, item in items.items():
             if item.get("status") != "waiting_cd2_upload":
                 continue
-            queued_upload = find_upload_for_path(upload_map, item.get("target") or "", cfg) if connected and (cd2_status or {}).get("upload_queue_complete") is not False else None
+            queued_upload = (
+                find_upload_for_waiting_item(item, key, upload_map, cfg, cd2_status)
+                if connected and (cd2_status or {}).get("upload_queue_complete") is not False
+                else None
+            )
             claim = item.get("cd2_upload_claim") or {}
             if queued_upload and cd2_upload_claim_accepts(item, key, queued_upload, cfg):
                 if cd2_upload_has_nonterminal_status(queued_upload):
@@ -4800,8 +4912,12 @@ def control_cd2_task(source_text: str, action: str, cfg: Dict):
     else:
         if cd2_status.get("upload_queue_complete") is False:
             return {"ok": False, "message": "CD2 上传队列读取不完整，暂不执行控制操作"}, 409
-        upload = find_upload_for_path(_upload_map, item.get("target") or "", cfg)
-        task = upload if upload and not cd2_upload_control_is_terminal(upload) else None
+        candidates = find_uploads_for_path(_upload_map, item.get("target") or "", cfg, cd2_status)
+        nonterminal = [entry for entry in candidates if not cd2_upload_control_is_terminal(entry)]
+        claim_key = str((item.get("cd2_upload_claim") or {}).get("upload_key") or "")
+        task = next((entry for entry in nonterminal if claim_key and str(entry.get("key") or "") == claim_key), None)
+        if task is None and nonterminal:
+            task = nonterminal[-1]
     if not task:
         return {"ok": False, "message": "当前 CD2 任务不存在、已完成或已进入终态"}, 409
 
@@ -6469,8 +6585,24 @@ def _process_item(source: Path, cfg: Dict, ignore_cd2_tasks: bool = False) -> No
             if existing_target and existing_target.exists():
                 if cd2_transfer_target_is_complete(target, existing_target):
                     final_target = existing_target
-                    existing_upload = find_upload_for_path(upload_map, existing_target, cfg)
-                    cd2_upload_already_done = bool(existing_upload and cd2_upload_done(existing_upload))
+                    invalidate_cd2_upload_cache()
+                    fresh_upload_map, fresh_cd2_status = fetch_cd2_uploads(cfg)
+                    if (fresh_cd2_status or {}).get("connected") and (fresh_cd2_status or {}).get("upload_queue_complete") is not False:
+                        existing_uploads = find_uploads_for_path(fresh_upload_map, existing_target, cfg, fresh_cd2_status)
+                        has_active_upload = any(
+                            cd2_upload_has_nonterminal_status(entry) or (
+                                not cd2_upload_control_is_terminal(entry)
+                                and not cd2_upload_done(entry)
+                                and not cd2_upload_failed(entry)
+                            )
+                            for entry in existing_uploads
+                        )
+                        existing_upload = None
+                        for entry in existing_uploads:
+                            existing_upload = pick_preferred_cd2_upload(existing_upload, entry)
+                        cd2_upload_already_done = bool(not has_active_upload and existing_upload and cd2_upload_done(existing_upload))
+                    else:
+                        cd2_upload_already_done = False
                     try:
                         if target.resolve() != existing_target.resolve() and (
                             cd2_upload_already_done
