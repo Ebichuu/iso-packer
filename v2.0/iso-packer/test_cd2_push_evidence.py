@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import app
+from test_support import setUpModule, tearDownModule  # noqa: F401
 
 
 class ImmediateTimer:
@@ -42,8 +43,7 @@ class CD2PushIntegrationTests(unittest.TestCase):
             "enabled": True, "watch_dir": str(self.source.parent), "output_dir": str(self.local.parent),
             "cd2_local_pull_dir": str(self.source.parent),
             "cd2_mount_root": str(self.cloud), "cd2_target_dir": str(self.cloud),
-            "cd2_require_mount": False, "cd2_transfer_enabled": True, "cd2_api_enabled": True,
-            "cd2_wait_upload_complete": True, "delete_source_after_success": True,
+            "cd2_require_mount": False, "cd2_transfer_enabled": True, "cd2_api_enabled": True, "delete_source_after_success": True,
             "cd2_upload_manual_paused": False, "cd2_upload_schedule_enabled": False,
         })
         self.data = {"items": {}, "active": None, "events": [], "cd2": {}}
@@ -115,15 +115,16 @@ class CD2PushIntegrationTests(unittest.TestCase):
         for preview, enabled in ((True, True), (False, False)):
             with self.subTest(preview=preview, enabled=enabled):
                 self.cfg["enabled"] = enabled
+                self.cfg["cd2_remote_source_dirs"] = ["/115/source"]
                 with patch.dict(os.environ, {"ISO_PACKER_DISABLE_WORKER": "1" if preview else "0"}), patch.object(app.threading, "Timer", ImmediateTimer), patch.object(app, "scan_once") as scan, patch.object(app, "refresh_cd2_directory") as refresh, patch.object(app, "recheck_waiting_cd2_uploads") as recheck:
-                    app.schedule_cd2_push_recheck(self.cfg, {"type": "FILE_SYSTEM_CHANGE", "path": str(self.target)})
+                    app.schedule_cd2_push_recheck(self.cfg, {"type": "FILE_SYSTEM_CHANGE", "path": "/115/source/Movie"})
                 scan.assert_not_called()
                 refresh.assert_not_called()
                 recheck.assert_called_once()
 
     def test_normal_startup_subscribes_after_state_load_and_before_recovery(self):
         order = []
-        with patch.dict(os.environ, {"ISO_PACKER_DISABLE_WORKER": "0"}), patch.object(app, "load_config", return_value=self.cfg), patch.object(app, "load_state", side_effect=lambda: order.append("load")), patch.object(app, "start_upload_control_once"), patch.object(app, "start_cd2_push_listener", side_effect=lambda _cfg: order.append("subscribe")), patch.object(app, "cleanup_interrupted_output_partials"), patch.object(app, "recover_interrupted_task", side_effect=lambda _cfg: order.append("recover")), patch.object(app.threading, "Thread"):
+        with patch.dict(os.environ, {"ISO_PACKER_DISABLE_WORKER": "0"}), patch.object(app, "load_config", return_value=self.cfg), patch.object(app, "load_state", side_effect=lambda: order.append("load")), patch.object(app, "start_upload_control_once"), patch.object(app, "start_cd2_push_listener", side_effect=lambda _cfg: order.append("subscribe")), patch.object(app, "cleanup_interrupted_output_partials"), patch.object(app, "recover_interrupted_task", side_effect=lambda: order.append("recover")), patch.object(app.threading, "Thread"):
             app.start_worker_once()
         self.assertEqual(order, ["load", "subscribe", "recover"])
 

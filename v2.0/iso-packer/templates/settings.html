@@ -166,11 +166,6 @@
                        class="rounded bg-zinc-50 border-zinc-200 accent-zinc-900 focus:ring-zinc-300 h-4 w-4">
                 <span class="font-semibold text-zinc-700">启用目录刷新</span>
             </label>
-            <label class="flex min-h-11 items-center gap-2 rounded-xl border border-zinc-200 bg-white px-3 cursor-pointer">
-                <input type="checkbox" name="cd2_webhook_enabled" aria-label="启用 Webhook" {% if config.cd2_webhook_enabled %}checked{% endif %}
-                       class="rounded bg-zinc-50 border-zinc-200 accent-zinc-900 focus:ring-zinc-300 h-4 w-4">
-                <span class="font-semibold text-zinc-700">启用 Webhook</span>
-            </label>
         </div>
         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div class="space-y-1.5 md:col-span-2">
@@ -196,11 +191,6 @@
             <div class="space-y-1.5">
                 <label id="cd2-secret-label" class="font-semibold text-zinc-700">CD2 API Token</label>
                 <input type="password" name="cd2_api_password" aria-label="CD2 API Token 或密码" placeholder="粘贴 API Token；留空则不修改" autocomplete="new-password"
-                       class="w-full bg-white border border-zinc-200 rounded-lg px-3 py-2 font-mono text-zinc-800 focus:outline-none focus:border-zinc-400 focus:ring-4 focus:ring-zinc-900/[0.015] shadow-inner transition-all duration-150">
-            </div>
-            <div class="space-y-1.5">
-                <label class="font-semibold text-zinc-700">Webhook 密钥</label>
-                <input type="password" name="cd2_webhook_secret" aria-label="Webhook 密钥" placeholder="可选；留空则不修改" autocomplete="new-password"
                        class="w-full bg-white border border-zinc-200 rounded-lg px-3 py-2 font-mono text-zinc-800 focus:outline-none focus:border-zinc-400 focus:ring-4 focus:ring-zinc-900/[0.015] shadow-inner transition-all duration-150">
             </div>
         </div>
@@ -260,28 +250,19 @@
                     <span class="block mt-1 text-[10px] text-zinc-500">开启后，ISO 完成封装后会转存到上方配置的上传目录。</span>
                 </span>
             </label>
-            <label class="flex items-start gap-3 cursor-pointer rounded-xl border border-zinc-200 bg-zinc-50/70 p-3">
-                <input type="checkbox" name="cd2_wait_upload_complete" aria-label="监控 CloudDrive 上传队列" {% if config.cd2_wait_upload_complete %}checked{% endif %}
-                       class="mt-1 rounded bg-white border-zinc-200 accent-zinc-900 focus:ring-zinc-300 h-4 w-4">
-                <span>
-                    <span class="block font-semibold text-zinc-800">监控 CloudDrive 上传队列</span>
-                    <span class="block mt-1 text-[10px] text-zinc-500">开启后，转存完成后继续跟踪上传队列，确认完成后再结束任务。</span>
-                </span>
-            </label>
             {% if config.cd2_require_mount %}
             <input type="hidden" name="cd2_require_mount" value="1">
             {% endif %}
         </div>
         <input type="hidden" name="cd2_path_aliases_text" value="{{ config.cd2_path_aliases_text }}">
-        <input type="hidden" name="cd2_upload_match_mode" value="{{ config.cd2_upload_match_mode or 'alias_only' }}">
         </div>
     </details>
 
     <details class="settings-card space-y-4" open>
         <summary class="settings-card-summary">
             <div>
-                <h3>上传暂停与每日窗口</h3>
-                <p class="mt-2 text-[11px] font-medium text-zinc-500">为本地上传预留时间，避免两地同时向 115 上传。所有时间按北京时间执行。</p>
+                <h3>上传暂停</h3>
+                <p class="mt-2 text-[11px] font-medium text-zinc-500">手动暂停，或定时避开 NAS 秒传；只暂停本软件的上传。</p>
             </div>
             <span class="settings-toggle"><span class="when-closed">展开</span><span class="when-open">收起</span></span>
         </summary>
@@ -290,20 +271,18 @@
             <div data-upload-schedule class="space-y-3 rounded-xl border border-zinc-200 bg-zinc-50/50 p-4">
                 <label class="flex cursor-pointer items-start gap-3">
                     <input type="checkbox" name="cd2_upload_schedule_enabled" {% if config.cd2_upload_schedule_enabled %}checked{% endif %} class="mt-0.5 h-4 w-4 rounded border-zinc-200 accent-zinc-900">
-                    <span><span class="block text-xs font-bold text-zinc-800">启用每日暂停窗口</span><span class="mt-1 block text-[11px] leading-5 text-zinc-500">默认关闭。窗口内暂停 CD2 全部上传，窗口外仅恢复本服务暂停的任务；手动暂停优先。</span></span>
+                    <span><span class="block text-xs font-bold text-zinc-800">定时避开 NAS 秒传</span><span class="mt-1 block text-[11px] leading-5 text-zinc-500">NAS 从 0 点起每隔“网盘秒传间隔”秒传一次；每次开始后的“安全间隔”内，暂停本软件的上传。</span></span>
                 </label>
-                <p class="text-[11px] leading-5 text-zinc-500">可添加多个自定义窗口，例如跨午夜的 23:30–次日 00:20。开始时间包含，结束时间不包含；请自行填写，不预设固定时刻。</p>
-                <div data-upload-window-rows class="space-y-2"></div>
-                <div class="flex flex-wrap items-center gap-3">
-                    <button type="button" data-upload-window-add class="min-h-10 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs font-bold text-zinc-700 hover:bg-zinc-100 focus:outline-none focus:ring-2 focus:ring-zinc-900 focus:ring-offset-2">添加暂停窗口</button>
-                    <span class="text-[10px] text-zinc-500">北京时间 · Asia/Shanghai</span>
+                <div class="grid grid-cols-2 gap-3">
+                    <label class="block text-[11px] font-semibold text-zinc-700">网盘秒传间隔（小时）
+                        <input type="number" name="cd2_upload_rapid_interval_hours" min="1" max="24" step="1" required value="{{ config.cd2_upload_rapid_interval_hours }}" class="mt-1 block min-h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-xs">
+                    </label>
+                    <label class="block text-[11px] font-semibold text-zinc-700">安全间隔（小时）
+                        <input type="number" name="cd2_upload_safe_gap_hours" min="1" max="23" step="1" required value="{{ config.cd2_upload_safe_gap_hours }}" class="mt-1 block min-h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-xs">
+                    </label>
                 </div>
-                <label class="block text-[11px] font-semibold text-zinc-600" data-upload-windows-fallback>
-                    每日暂停窗口（每行 HH:MM-HH:MM）
-                    <textarea name="cd2_upload_pause_windows_text" rows="3" class="mt-1 w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-xs">{% for window in config.cd2_upload_pause_windows or [] %}{{ window.start }}-{{ window.end }}{{ '\n' if not loop.last else '' }}{% endfor %}</textarea>
-                </label>
-                <p data-upload-window-error role="alert" class="hidden text-[11px] font-bold text-red-700"></p>
-                <p class="text-[11px] font-semibold text-zinc-500">每日窗口的修改需要点击页面底部“安全保存配置”后生效。</p>
+                <p data-upload-schedule-preview class="text-[11px] leading-5 text-zinc-600"></p>
+                <p class="text-[11px] font-semibold text-zinc-500">按北京时间计算，改完点页面底部“安全保存配置”生效。</p>
             </div>
         </div>
     </details>
@@ -313,17 +292,12 @@
         <summary class="settings-card-summary">
             <div>
                 <h3 class="!border-b-0 !pb-0">高级同步参数</h3>
-                <p class="mt-2 text-[11px] font-medium text-zinc-500">默认不用调整；只有上传队列确认或 Webhook 刷新异常时再展开。</p>
+                <p class="mt-2 text-[11px] font-medium text-zinc-500">默认不用调整；只有上传状态读取或目录刷新异常时再展开。</p>
             </div>
             <span class="settings-toggle"><span class="when-closed">展开</span><span class="when-open">收起</span></span>
         </summary>
         <div class="settings-card-body space-y-4">
         <div class="flex gap-4 flex-wrap border-t border-zinc-100 pt-4">
-            <label class="flex items-center gap-2 cursor-pointer">
-                <input type="checkbox" name="cd2_refresh_after_source_event" aria-label="源目录事件后刷新" {% if config.cd2_refresh_after_source_event %}checked{% endif %}
-                       class="rounded bg-zinc-50 border-zinc-200 accent-zinc-900 focus:ring-zinc-300 h-4 w-4">
-                <span class="font-semibold text-zinc-700">源目录事件后刷新</span>
-            </label>
             <label class="flex items-center gap-2 cursor-pointer">
                 <input type="checkbox" name="cd2_refresh_after_transfer" aria-label="转移完成后刷新" {% if config.cd2_refresh_after_transfer %}checked{% endif %}
                        class="rounded bg-zinc-50 border-zinc-200 accent-zinc-900 focus:ring-zinc-300 h-4 w-4">
@@ -334,31 +308,6 @@
             <div class="space-y-1.5">
                 <label class="font-semibold text-zinc-700">队列轮询（秒）</label>
                 <input type="number" name="cd2_queue_poll_seconds" aria-label="队列轮询秒数" value="{{ config.cd2_queue_poll_seconds }}" min="1"
-                       class="w-full bg-[#fbfbfa] border border-zinc-200 rounded-lg px-3 py-2 font-mono text-zinc-800 focus:outline-none focus:border-zinc-400 focus:ring-4 focus:ring-zinc-900/[0.015] shadow-inner transition-all duration-150">
-            </div>
-            <div class="space-y-1.5">
-                <label class="font-semibold text-zinc-700">事件来源</label>
-                <input type="text" name="cd2_event_source" aria-label="事件来源" value="{{ config.cd2_event_source }}"
-                       class="w-full bg-[#fbfbfa] border border-zinc-200 rounded-lg px-3 py-2 font-mono text-zinc-800 focus:outline-none focus:border-zinc-400 focus:ring-4 focus:ring-zinc-900/[0.015] shadow-inner transition-all duration-150">
-            </div>
-            <div class="space-y-1.5">
-                <label class="font-semibold text-zinc-700">事件防抖（秒）</label>
-                <input type="number" name="cd2_event_debounce_seconds" aria-label="事件防抖秒数" value="{{ config.cd2_event_debounce_seconds }}" min="0"
-                       class="w-full bg-[#fbfbfa] border border-zinc-200 rounded-lg px-3 py-2 font-mono text-zinc-800 focus:outline-none focus:border-zinc-400 focus:ring-4 focus:ring-zinc-900/[0.015] shadow-inner transition-all duration-150">
-            </div>
-            <div class="space-y-1.5">
-                <label class="font-semibold text-zinc-700">事件去重 TTL（秒）</label>
-                <input type="number" name="cd2_event_dedupe_ttl_seconds" aria-label="事件去重 TTL 秒数" value="{{ config.cd2_event_dedupe_ttl_seconds }}" min="0"
-                       class="w-full bg-[#fbfbfa] border border-zinc-200 rounded-lg px-3 py-2 font-mono text-zinc-800 focus:outline-none focus:border-zinc-400 focus:ring-4 focus:ring-zinc-900/[0.015] shadow-inner transition-all duration-150">
-            </div>
-            <div class="space-y-1.5">
-                <label class="font-semibold text-zinc-700">上传确认延迟（秒）</label>
-                <input type="number" name="cd2_confirm_delay_seconds" aria-label="上传确认延迟秒数" value="{{ config.cd2_confirm_delay_seconds }}" min="0"
-                       class="w-full bg-[#fbfbfa] border border-zinc-200 rounded-lg px-3 py-2 font-mono text-zinc-800 focus:outline-none focus:border-zinc-400 focus:ring-4 focus:ring-zinc-900/[0.015] shadow-inner transition-all duration-150">
-            </div>
-            <div class="space-y-1.5">
-                <label class="font-semibold text-zinc-700">稳定确认次数</label>
-                <input type="number" name="cd2_confirm_stable_checks" aria-label="稳定确认次数" value="{{ config.cd2_confirm_stable_checks }}" min="1"
                        class="w-full bg-[#fbfbfa] border border-zinc-200 rounded-lg px-3 py-2 font-mono text-zinc-800 focus:outline-none focus:border-zinc-400 focus:ring-4 focus:ring-zinc-900/[0.015] shadow-inner transition-all duration-150">
             </div>
         </div>
