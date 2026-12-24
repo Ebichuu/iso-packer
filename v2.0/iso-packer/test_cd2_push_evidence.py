@@ -50,7 +50,7 @@ class CD2PushIntegrationTests(unittest.TestCase):
         for name, value in {
             "state": self.data, "_process_config": self.cfg, "_worker_process_child": True,
             "worker_started": False, "save_state_locked": lambda: None, "log": lambda *_: None,
-            "cd2_push_scan_timer": None, "cd2_push_listener": {"thread": None},
+            "cd2_push_scan_timers": {}, "cd2_push_listener": {"thread": None},
             "cd2_client_cache": {"upload_map": {}, "upload_status": None},
         }.items():
             manager = patch.object(app, name, value)
@@ -116,7 +116,7 @@ class CD2PushIntegrationTests(unittest.TestCase):
             with self.subTest(preview=preview, enabled=enabled):
                 self.cfg["enabled"] = enabled
                 self.cfg["cd2_remote_source_dirs"] = ["/115/source"]
-                with patch.dict(os.environ, {"ISO_PACKER_DISABLE_WORKER": "1" if preview else "0"}), patch.object(app.threading, "Timer", ImmediateTimer), patch.object(app, "scan_once") as scan, patch.object(app, "refresh_cd2_directory") as refresh, patch.object(app, "recheck_waiting_cd2_uploads") as recheck:
+                with patch.dict(os.environ, {"ISO_PACKER_DISABLE_WORKER": "1" if preview else "0"}), patch.object(app.threading, "Timer", ImmediateTimer), patch.object(app, "request_scan") as scan, patch.object(app, "refresh_cd2_directory") as refresh, patch.object(app, "recheck_waiting_cd2_uploads") as recheck:
                     app.schedule_cd2_push_recheck(self.cfg, {"type": "FILE_SYSTEM_CHANGE", "path": "/115/source/Movie"})
                 scan.assert_not_called()
                 refresh.assert_not_called()

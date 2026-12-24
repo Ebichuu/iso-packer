@@ -231,19 +231,49 @@ def cd2_remote_source_dirs_to_text(cfg: Dict) -> str:
     return "\n".join(parse_cd2_remote_source_dirs((cfg or {}).get("cd2_remote_source_dirs")))
 
 
-def alias_variants_for_path(path: str, aliases: Iterable[Dict[str, str]]) -> List[str]:
-    normalized = normalize_path_text(path)
-    variants = [normalized] if normalized else []
-    lowered = normalized.lower()
+def path_under(path: str, root: str) -> bool:
+    """path is root or inside it, ignoring case; a root of "/" holds every absolute path."""
+    value = normalize_path_text(path).lower()
+    base = normalize_path_text(root).lower()
+    if not value or not base:
+        return False
+    if base == "/":
+        return value.startswith("/")
+    return value == base or value.startswith(base + "/")
+
+
+def rebase_path(path: str, root: str, new_root: str) -> str:
+    """Move path from under root to under new_root; "" when it is not under root."""
+    if not path_under(path, root) or not normalize_path_text(new_root):
+        return ""
+    value = normalize_path_text(path)
+    base = normalize_path_text(root)
+    rest = value if base == "/" else value[len(base):]
+    return normalize_path_text(normalize_path_text(new_root) + "/" + rest.lstrip("/")) if rest.strip("/") else normalize_path_text(new_root)
+
+
+def alias_pairs(aliases: Iterable[Dict[str, str]], direction: str = "both") -> List[tuple]:
+    """(from, to) prefix pairs, longest prefix first so a nested alias wins over its parent."""
+    pairs = []
     for alias in aliases or []:
         local = normalize_path_text((alias or {}).get("local"))
         remote = normalize_path_text((alias or {}).get("remote"))
-        for source, target in ((local, remote), (remote, local)):
-            source_lower = source.lower()
-            if lowered == source_lower:
-                variants.append(target)
-            elif lowered.startswith(source_lower + "/"):
-                variants.append(target + normalized[len(source):])
+        if not local or not remote:
+            continue
+        if direction in {"both", "to_remote"}:
+            pairs.append((local, remote))
+        if direction in {"both", "to_local"}:
+            pairs.append((remote, local))
+    return sorted(pairs, key=lambda pair: len(pair[0]), reverse=True)
+
+
+def alias_variants_for_path(path: str, aliases: Iterable[Dict[str, str]]) -> List[str]:
+    normalized = normalize_path_text(path)
+    variants = [normalized] if normalized else []
+    for source, target in alias_pairs(aliases):
+        moved = rebase_path(normalized, source, target)
+        if moved:
+            variants.append(moved)
     result = []
     seen = set()
     for value in variants:

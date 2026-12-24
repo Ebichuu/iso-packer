@@ -25,7 +25,10 @@ from core import (
     PARTIAL_EXTENSIONS,
     TERMINAL_STATUSES,
     VIDEO_EXTENSIONS,
+    alias_pairs,
     alias_variants_for_path,
+    path_under,
+    rebase_path,
     apply_task_timings,
     badge_class,
     cd2_client_key_from_cfg,
@@ -51,11 +54,15 @@ from release_calendar_fetcher import apply_tmdb_result, refresh_release_calendar
 from upload_control import beijing_now, parse_manual_until, parse_rapid_schedule, upload_control_status
 
 try:
+    import grpc
     from clouddrive2_client import CloudDriveClient
     from clouddrive2_client.proto import clouddrive_pb2 as cd2_pb2
+    from clouddrive2_client.proto import clouddrive_pb2_grpc as cd2_pb2_grpc
 except Exception:
+    grpc = None
     CloudDriveClient = None
     cd2_pb2 = None
+    cd2_pb2_grpc = None
 
 # 数据目录：优先使用 /data（持久化挂载），否则使用当前目录
 APP_DIR = Path(os.getenv("DATA_DIR", "/data"))
@@ -147,7 +154,10 @@ cd2_push_listener = {
     "config_key": None,
     "ready_event": None,
 }
-cd2_push_scan_timer = None
+cd2_push_scan_timers: Dict[str, threading.Timer] = {}  # one pending check per kind: "tasks", "files"
+scan_lock = threading.Lock()
+scan_wakeup = threading.Event()
+scanner_thread: Optional[threading.Thread] = None
 CD2_GRPC_CHANNEL_OPTIONS = (
     ("grpc.enable_http_proxy", 0),
     ("grpc.keepalive_time_ms", 30000),
@@ -193,6 +203,7 @@ FAILURE_LABELS = {
     "cd2_upload_missing": "CD2 上传任务未出现",
     "cd2_upload_failed": "CD2 上传失败",
     "cd2_copy_failed": "CD2 复制失败",
+    "cd2_copy_incomplete": "CD2 复制不完整",
     "cd2_pull_missing_result": "CD2 拉取结果缺失",
     "cd2_pull_local_missing": "CD2 本地挂载结果缺失",
     "unexpected_error": "任务异常",
@@ -216,6 +227,7 @@ FAILURE_SUGGESTIONS = {
     "cd2_upload_missing": "点击“重新检测”重新读取队列；若已在云端确认完整，可使用“确认已上传”。",
     "cd2_upload_failed": "CD2 API 已报告上传失败；检查任务详情后重新检测或重新提交。",
     "cd2_copy_failed": "CD2 API 已报告复制失败；检查复制任务详情后重新拉取。",
+    "cd2_copy_incomplete": "CD2 的复制任务已消失，但目标文件夹和源文件夹大小不一致；在网盘里删掉不完整的文件夹后，清除这条记录再重新拉取。",
     "cd2_pull_missing_result": "CD2 复制任务已结束但目标不存在，系统会自动重试一次；仍失败时请检查 CD2 目标目录和复制权限。",
     "cd2_pull_local_missing": "CD2 远端结果已存在但本地挂载目录不可见，请检查容器的 /CloudNAS 挂载和 CloudDrive2 挂载状态。",
     "unexpected_error": "查看系统日志里的异常堆栈，确认后可手动重新封装。",
@@ -1575,29 +1587,18 @@ def tmdb_config_from_cfg(cfg: Dict) -> Dict:
 
 
 def cd2_remote_path_for_refresh(path: str, cfg: Dict) -> str:
-    aliases = cd2_path_aliases_from_cfg(cfg or {})
-    for value in alias_variants_for_path(path, aliases):
-        normalized = normalize_path_text(value)
-        for alias in aliases:
-            remote = normalize_path_text((alias or {}).get("remote"))
-            if remote and (normalized == remote or normalized.startswith(remote + "/")):
-                return normalized
-    return normalize_path_text(path)
+    """The CD2 path of a local or CD2 path."""
+    return cd2_local_path_to_remote(path, cfg) or normalize_path_text(path)
 
 
 def cd2_local_path_to_remote(path: str, cfg: Dict) -> str:
     normalized = normalize_path_text(path)
     if not normalized:
         return ""
-    for alias in cd2_path_aliases_from_cfg(cfg or {}):
-        local = normalize_path_text((alias or {}).get("local"))
-        remote = normalize_path_text((alias or {}).get("remote"))
-        if not local or not remote:
-            continue
-        if normalized == local:
-            return remote
-        if normalized.startswith(local + "/"):
-            return normalize_path_text(remote + normalized[len(local):])
+    for local, remote in alias_pairs(cd2_path_aliases_from_cfg(cfg or {}), "to_remote"):
+        moved = rebase_path(normalized, local, remote)
+        if moved:
+            return moved
     return ""
 
 
@@ -1724,7 +1725,8 @@ def create_cd2_monitor_copy_tasks_for_browser_sources(cfg: Dict, sources: list[P
 def cd2_pull_dest_dir_from_cfg(cfg: Dict) -> str:
     explicit = normalize_path_text((cfg or {}).get("cd2_remote_pull_dest_dir"))
     if explicit:
-        return explicit
+        # The folder picker may hand over the local mount path of the folder.
+        return cd2_remote_path_for_refresh(explicit, cfg)
     local_dir = normalize_path_text((cfg or {}).get("cd2_local_pull_dir") or (cfg or {}).get("watch_dir") or DEFAULT_CONFIG["watch_dir"])
     return cd2_local_path_to_remote(local_dir, cfg)
 
@@ -1734,11 +1736,11 @@ def cd2_remote_source_roots(cfg: Dict) -> list[str]:
 
 
 def remote_path_under(path: str, root: str) -> bool:
-    value = normalize_path_text(path).lower()
-    base = normalize_path_text(root).lower()
+    value = normalize_path_text(path)
+    base = normalize_path_text(root)
     if any(part in {".", ".."} for part in value.split("/") + base.split("/")):
         return False
-    return bool(value and base and (value == base or value.startswith(base + "/")))
+    return path_under(value, base)
 
 
 def cd2_already_exists_message(text: str) -> bool:
@@ -2080,14 +2082,63 @@ def cd2_directory_parent(path: str) -> Optional[str]:
     return parent
 
 
-def cd2_disc_type_for_remote_path(client, path: str) -> str:
-    sub_files = list_cd2_sub_files(client, path, force_refresh=True)
-    names = {cd2_file_name(item).lower() for item in sub_files if cd2_file_is_dir(item)}
+def cd2_disc_type_of_children(children) -> str:
+    names = {cd2_file_name(item).lower() for item in children or [] if cd2_file_is_dir(item)}
     if "bdmv" in names:
         return "BDMV"
     if "video_ts" in names:
         return "VIDEO_TS"
     return ""
+
+
+# A remote folder is one disc when BDMV/VIDEO_TS sits directly in it, or a
+# multi-disc set (a TV season) when discs sit up to two levels below it, as
+# in Show.S01/Disc1/BDMV or Show/Season 1/Disc 1/BDMV. The whole folder is
+# pulled; each disc is then packed on its own.
+CD2_REMOTE_DISC_SEARCH_DEPTH = 2
+# Folders already known to hold discs, by path, with their write time: an
+# unchanged folder is not listed again on every scan.
+cd2_remote_layout_cache: Dict[str, tuple] = {}
+
+
+def cd2_remote_disc_layout(client, path: str, children=None, force_refresh: bool = False) -> tuple[str, int]:
+    """("BDMV" or "VIDEO_TS", number of discs) of a remote folder; ("", 0) when it holds none."""
+    if children is None:
+        children = list_cd2_sub_files(client, path, force_refresh=force_refresh)
+    disc_type = cd2_disc_type_of_children(children)
+    if disc_type:
+        return disc_type, 1
+    found_type, count = "", 0
+    stack = [(cd2_file_path(child, path), 1) for child in children if cd2_file_is_dir(child)
+             and not cd2_file_name(child).startswith(".") and cd2_file_name(child).lower() not in DISC_ROOT_SKIP_DIRS]
+    while stack:
+        folder, depth = stack.pop()
+        sub_files = list_cd2_sub_files(client, folder, force_refresh=False)
+        disc_type = cd2_disc_type_of_children(sub_files)
+        if disc_type:
+            found_type = found_type or disc_type
+            count += 1
+            continue
+        if depth < CD2_REMOTE_DISC_SEARCH_DEPTH:
+            stack.extend((cd2_file_path(child, folder), depth + 1) for child in sub_files if cd2_file_is_dir(child)
+                         and not cd2_file_name(child).startswith(".") and cd2_file_name(child).lower() not in DISC_ROOT_SKIP_DIRS)
+    return found_type, count
+
+
+def cached_cd2_remote_disc_layout(client, folder, path: str) -> tuple[str, int]:
+    path = normalize_path_text(path)
+    written = cd2_file_mtime(folder)
+    cached = cd2_remote_layout_cache.get(path)
+    if written and cached and cached[0] == written:
+        return cached[1]
+    layout = cd2_remote_disc_layout(client, path)
+    if written and layout[0]:
+        cd2_remote_layout_cache[path] = (written, layout)
+    return layout
+
+
+def cd2_disc_type_for_remote_path(client, path: str) -> str:
+    return cd2_remote_disc_layout(client, path)[0]
 
 
 def cd2_root_is_disc_structure(children, disc_type: str) -> bool:
@@ -2177,14 +2228,19 @@ def scan_cd2_remote_candidates(cfg: Dict, force_refresh: bool = False, client=No
                 child_path = cd2_file_path(child, current_root)
                 child_depth = current_depth + 1
                 disc_type = root_disc_type if current_depth == 0 else ""
+                disc_count = 1 if disc_type else 0
                 if not disc_type:
                     try:
-                        sub_files = list_cd2_sub_files(client, child_path, force_refresh=False)
+                        if child_depth < scan_depth:
+                            # Not yet the deepest level: only a disc directly
+                            # inside counts; other folders are searched below.
+                            disc_type = cd2_disc_type_of_children(list_cd2_sub_files(client, child_path, force_refresh=False))
+                            disc_count = 1 if disc_type else 0
+                        else:
+                            disc_type, disc_count = cached_cd2_remote_disc_layout(client, child, child_path)
                     except Exception as exc:
                         payload["errors"].append({"root": child_path, "message": cd2_error_message(exc)})
                         continue
-                    names = {cd2_file_name(item).lower() for item in sub_files if cd2_file_is_dir(item)}
-                    disc_type = "BDMV" if "bdmv" in names else ("VIDEO_TS" if "video_ts" in names else "")
                 if disc_type:
                     pull_status = cd2_remote_candidate_status(cfg, child_path)
                     candidate = {
@@ -2193,6 +2249,7 @@ def scan_cd2_remote_candidates(cfg: Dict, force_refresh: bool = False, client=No
                         "root": remote_root,
                         "depth": child_depth,
                         "disc_type": disc_type,
+                        "disc_count": disc_count,
                         "size": cd2_file_size(child),
                         "modified": cd2_file_mtime(child),
                         **pull_status,
@@ -2341,49 +2398,6 @@ def cd2_auto_pull_claim_status(cfg: Dict, source_path: str, dest_dir: str) -> Op
                 save_state_locked()
             else:
                 return claim
-        if stale_creating:
-            claim = None
-        if not claim:
-            for item in matching_items:
-                item_status = item.get("status") or ""
-                if item.get("cd2_pull_finished_at") or item_status in {"done", "transfer_done", "waiting_cd2_upload"}:
-                    legacy_status = "completed"
-                elif item_status in {"failed", "verify_failed", "transfer_failed", "removed"}:
-                    continue
-                else:
-                    legacy_status = "submitted"
-                claim = {
-                    "source_path": source_path,
-                    "dest_dir": dest_dir,
-                    "mode": item.get("cd2_pull_mode") or "auto",
-                    "status": legacy_status,
-                    "created_at": item.get("cd2_pull_created_at") or now(),
-                    "updated_at": now(),
-                    "legacy": True,
-                }
-                claims[claim_key] = claim
-                save_state_locked()
-                return dict(claim)
-        recent = list((state.get("cd2", {}).get("pull", {}) or {}).get("recent_results") or [])
-        for result in reversed(recent):
-            if not result.get("ok"):
-                continue
-            if normalize_path_text(result.get("source_path")) != source_path:
-                continue
-            if normalize_path_text(result.get("dest_dir")) != dest_dir:
-                continue
-            claim = {
-                "source_path": source_path,
-                "dest_dir": dest_dir,
-                "mode": result.get("mode") or "auto",
-                "status": "submitted",
-                "created_at": result.get("created_at") or now(),
-                "updated_at": now(),
-                "legacy": True,
-            }
-            claims[claim_key] = claim
-            save_state_locked()
-            return dict(claim)
     return None
 
 
@@ -2569,34 +2583,114 @@ def reconcile_cd2_auto_pull_claims(cfg: Dict, cd2_status: Optional[Dict]) -> Dic
                 summary["failed"] += 1
                 log(f"CD2 复制失败: {source_path}: {message}")
             elif is_copy_task_done(task):
-                completed_at = now()
-                update_cd2_auto_pull_claim(
-                    source_path,
-                    dest_dir,
-                    "completed",
-                    api_completed_at=completed_at,
-                    last_task=task,
-                )
-                update_cd2_pull_item_result(cfg, claim, "waiting_cd2_pull", "CD2 API 已报告复制完成，等待本地监控目录同步")
-                local_path = cd2_pull_item_path(cfg, claim)
-                with lock:
-                    item = state.setdefault("items", {}).setdefault(str(local_path), {})
-                    item["cd2_pull_finished_at"] = completed_at
-                    item["cd2_pull_api_completed_at"] = completed_at
-                    item.pop("error", None)
-                    save_state_locked()
+                finish_cd2_pull_claim(cfg, claim, task, "CD2 API 已报告复制完成，等待本地监控目录同步")
                 summary["completed"] += 1
             else:
                 update_cd2_pull_item_result(cfg, claim, "waiting_cd2_pull", task.get("human") or "等待 CD2 复制完成")
                 summary["waiting"] += 1
             continue
 
-        # GetCopyTasks only exposes the current API view. Absence is not a
-        # terminal result, so leave the claim pending for the next API read.
-        update_cd2_auto_pull_claim(source_path, dest_dir, "submitted")
-        update_cd2_pull_item_result(cfg, claim, "waiting_cd2_pull", "CD2 API 当前未返回对应复制任务，等待下次刷新")
-        summary["waiting"] += 1
+        # GetCopyTasks only lists what CD2 holds now: a finished task can be
+        # cleared, and a CD2 restart drops them all. After a grace period the
+        # copy itself is compared with its source.
+        if not claim.get("missing_since"):
+            update_cd2_auto_pull_claim(source_path, dest_dir, "submitted", missing_since=now())
+            update_cd2_pull_item_result(cfg, claim, "waiting_cd2_pull", "CD2 当前没有列出这个复制任务，稍后核对复制结果")
+            summary["waiting"] += 1
+            continue
+        verdict, message = check_missing_cd2_copy(cfg, claim)
+        if verdict == "completed":
+            finish_cd2_pull_claim(cfg, claim, None, "CD2 已不再列出复制任务，核对目标文件夹与源文件夹大小一致")
+            summary["completed"] += 1
+        elif verdict == "missing":
+            # Nothing was copied: forget this pull so the source is pulled again.
+            record_cd2_pull_result(source_path, dest_dir, False, f"CloudDrive2：{message}", disc_type=claim.get("disc_type") or "",
+                                   mode=mode, failure_code="cd2_copy_missing", retryable=True)
+            local_key = str(cd2_pull_item_path(cfg, claim))
+            with lock:
+                item = state.get("items", {}).get(local_key)
+                if item and normalize_path_text(item.get("cd2_pull_source")) == source_path and item.get("status") == "waiting_cd2_pull":
+                    state["items"].pop(local_key, None)
+                save_state_locked()
+            release_cd2_auto_pull_claim(source_path, dest_dir)
+            summary["retried"] += 1
+            log(f"CD2 复制任务已消失且没有复制出任何内容，等待重新拉取: {source_path}")
+        elif verdict == "incomplete":
+            failure_message = f"CloudDrive2：{message}"
+            update_cd2_auto_pull_claim(source_path, dest_dir, "failed", failure_code="cd2_copy_incomplete", error=failure_message, failed_at=now())
+            record_cd2_pull_result(source_path, dest_dir, False, failure_message, disc_type=claim.get("disc_type") or "",
+                                   mode=mode, failure_code="cd2_copy_incomplete", retryable=False)
+            update_cd2_pull_item_result(cfg, claim, "transfer_failed", failure_message, "cd2_copy_incomplete")
+            summary["failed"] += 1
+            log(f"CD2 复制任务已消失且复制不完整: {source_path}: {message}")
+        else:
+            summary["waiting"] += 1
     return summary
+
+
+CD2_PULL_MISSING_GRACE_SECONDS = 120
+
+
+def finish_cd2_pull_claim(cfg: Dict, claim: Dict, task: Optional[Dict], message: str) -> None:
+    source_path = normalize_path_text(claim.get("source_path"))
+    dest_dir = normalize_path_text(claim.get("dest_dir"))
+    completed_at = now()
+    update_cd2_auto_pull_claim(source_path, dest_dir, "completed", api_completed_at=completed_at,
+                               **({"last_task": task} if task else {}))
+    update_cd2_pull_item_result(cfg, claim, "waiting_cd2_pull", message)
+    local_path = cd2_pull_item_path(cfg, claim)
+    with lock:
+        item = state.setdefault("items", {}).setdefault(str(local_path), {})
+        item["cd2_pull_finished_at"] = completed_at
+        item["cd2_pull_api_completed_at"] = completed_at
+        item.pop("error", None)
+        save_state_locked()
+
+
+def cd2_rpc_not_found(exc: Exception) -> bool:
+    code = getattr(exc, "code", None)
+    try:
+        if callable(code) and getattr(code(), "name", "") == "NOT_FOUND":
+            return True
+    except Exception:
+        pass
+    text = str(exc).lower()
+    return "not found" in text or "not_found" in text or "不存在" in text
+
+
+def check_missing_cd2_copy(cfg: Dict, claim: Dict) -> tuple[str, str]:
+    """Compare a copy whose task CD2 no longer lists with its source.
+
+    Returns ("completed" | "missing" | "incomplete" | "wait", message).
+    """
+    if seconds_between(claim.get("missing_since")) < CD2_PULL_MISSING_GRACE_SECONDS:
+        return "wait", ""
+    if claim.get("missing_checked_at") and seconds_between(claim.get("missing_checked_at")) < CD2_PULL_MISSING_GRACE_SECONDS:
+        return "wait", ""
+    source_path = normalize_path_text(claim.get("source_path"))
+    dest_dir = normalize_path_text(claim.get("dest_dir"))
+    update_cd2_auto_pull_claim(source_path, dest_dir, "submitted", missing_checked_at=now())
+    client = get_cd2_client(cfg)
+    if client is None:
+        return "wait", ""
+    result_paths = [normalize_path_text(path) for path in claim.get("result_paths") or [] if normalize_path_text(path)]
+    target = result_paths[0] if result_paths else f"{dest_dir.rstrip('/')}/{source_path.rsplit('/', 1)[-1]}"
+    try:
+        source = cd2_call_rpc(client, "GetFileDetailProperties", cd2_pb2.FileRequest(path=source_path))
+    except Exception:
+        return "wait", ""
+    try:
+        copied = cd2_call_rpc(client, "GetFileDetailProperties", cd2_pb2.FileRequest(path=target))
+    except Exception as exc:
+        if cd2_rpc_not_found(exc):
+            return "missing", "复制任务已不在 CD2 列表里，目标位置也没有这个文件夹，会重新拉取"
+        return "wait", ""
+    source_size, source_files = int(getattr(source, "totalSize", 0) or 0), int(getattr(source, "totalFileCount", 0) or 0)
+    copied_size, copied_files = int(getattr(copied, "totalSize", 0) or 0), int(getattr(copied, "totalFileCount", 0) or 0)
+    if source_size > 0 and (copied_size, copied_files) == (source_size, source_files):
+        return "completed", ""
+    return "incomplete", (f"复制任务已不在 CD2 列表里，目标文件夹只有 {copied_files}/{source_files} 个文件、"
+                          f"{format_size(copied_size)} / {format_size(source_size)}；请在网盘里检查后清除这条记录再重新拉取")
 
 
 def cd2_remote_candidate_status(cfg: Dict, source_path: str) -> Dict:
@@ -2892,12 +2986,6 @@ def cd2_remote_task_matches_pull(source_path: str, dest_dir: str, cd2_status: Op
             continue
         if cd2_copy_task_matches_claim(task, source_path, dest_dir, allow_descendants=True):
             return True
-    for task in cd2_status.get("downloads", []) or []:
-        if is_download_done(task):
-            continue
-        task_path = normalize_path_text(task.get("path") or task.get("key") or "")
-        if cd2_task_source_matches_path(task_path, source_path):
-            return True
     return False
 
 
@@ -2998,6 +3086,11 @@ def create_cd2_pull_task(cfg: Dict, source_path: str, mode: str = "manual", cd2_
     try:
         result = cd2_copy_file(client, [source_path], dest_dir)
         ok, message, result_paths = cd2_result_success(result)
+    except UploadPaused as exc:
+        # Paused on purpose, not a failed pull: no failure record, no cool-down.
+        if claim_created:
+            release_cd2_auto_pull_claim(source_path, dest_dir)
+        return {"ok": False, "message": str(exc)}, 409
     except Exception as exc:
         ok, message, result_paths = False, cd2_error_message(exc), []
     record_cd2_pull_result(source_path, dest_dir, ok, message or "CD2 拉取任务已创建", disc_type, result_paths, mode)
@@ -3061,18 +3154,17 @@ def maybe_auto_pull_cd2_candidate(cfg: Dict, cd2_status: Optional[Dict]) -> Opti
     if not parse_cd2_remote_source_dirs(cfg.get("cd2_remote_source_dirs")):
         return None
     if not cd2_pull_dest_dir_from_cfg(cfg):
-        with lock:
-            cd2_state = state.setdefault("cd2", {})
-            auto_state = cd2_state.setdefault("auto_pull", {})
-            auto_state["last_result"] = {
-                "ok": False,
-                "message": "未配置下载目录",
-                "checked_at": now(),
-            }
-            save_state_locked()
+        remember_auto_pull_result({"ok": False, "message": "未配置下载目录", "checked_at": now()})
         return None
 
     reconcile_cd2_auto_pull_claims(cfg, cd2_status)
+
+    if upload_control_status(current_upload_control_config(cfg))["effective_paused"]:
+        # Pulls wait for the pause to end; do not even list the cloud dirs.
+        return remember_auto_pull_result({
+            "ok": True, "checked_at": now(), "candidate_count": 0, "created": False, "created_count": 0,
+            "message": "上传暂停期间不创建自动拉取任务", "skipped": [],
+        })
 
     max_active_tasks = int_config(cfg, "cd2_auto_pull_max_active_tasks", DEFAULT_CONFIG["cd2_auto_pull_max_active_tasks"], minimum=1)
     active_pull_count = cd2_auto_pull_active_count()
@@ -3088,11 +3180,7 @@ def maybe_auto_pull_cd2_candidate(cfg: Dict, cd2_status: Optional[Dict]) -> Opti
             "max_active_tasks": max_active_tasks,
             "skipped": [],
         }
-        with lock:
-            cd2_state = state.setdefault("cd2", {})
-            cd2_state.setdefault("auto_pull", {})["last_result"] = result
-            save_state_locked()
-        return result
+        return remember_auto_pull_result(result)
 
     payload = controlled_cd2_remote_candidates(cfg, force_refresh=False)
     result = {
@@ -3109,11 +3197,7 @@ def maybe_auto_pull_cd2_candidate(cfg: Dict, cd2_status: Optional[Dict]) -> Opti
         "skipped": [],
     }
     if not payload.get("ok"):
-        with lock:
-            cd2_state = state.setdefault("cd2", {})
-            cd2_state.setdefault("auto_pull", {})["last_result"] = result
-            save_state_locked()
-        return result
+        return remember_auto_pull_result(result)
 
     for candidate in payload.get("candidates") or []:
         if result["created_count"] >= result["max_tasks_per_scan"]:
@@ -3157,11 +3241,18 @@ def maybe_auto_pull_cd2_candidate(cfg: Dict, cd2_status: Optional[Dict]) -> Opti
         result["message"] = f"本轮已创建 {result['created_count']} 个 CD2 自动拉取任务"
     elif result["skipped"]:
         result["message"] = result["skipped"][0].get("message") or result["message"]
+    return remember_auto_pull_result(result)
+
+
+def remember_auto_pull_result(result: Dict) -> Dict:
+    """Keep the latest auto-pull outcome for the page; write it to disk only
+    when it says something new, not on every scan."""
     with lock:
-        cd2_state = state.setdefault("cd2", {})
-        auto_state = cd2_state.setdefault("auto_pull", {})
+        auto_state = state.setdefault("cd2", {}).setdefault("auto_pull", {})
+        previous = auto_state.get("last_result") or {}
         auto_state["last_result"] = result
-        save_state_locked()
+        if result.get("created") or (previous.get("message"), previous.get("ok")) != (result.get("message"), result.get("ok")):
+            save_state_locked()
     return result
 
 
@@ -3308,18 +3399,126 @@ def cd2_auth_mode_from_cfg(cfg: Dict) -> str:
     return mode
 
 
+CD2_RPC_ERROR_MESSAGES = {
+    "DEADLINE_EXCEEDED": "CD2 没有在时限内响应，稍后自动重试",
+    "UNAUTHENTICATED": "CD2 认证失败：请检查认证方式、API Token 或用户名密码",
+    "PERMISSION_DENIED": "CD2 拒绝了这个操作：请检查 API Token 的权限",
+    "UNAVAILABLE": "CD2 API 地址不可达：请检查地址、端口和容器网络",
+    "NOT_FOUND": "CD2 里找不到这个路径",
+    "UNIMPLEMENTED": "当前 CD2 版本不支持这个接口",
+}
+
+
 def cd2_error_message(exc: Exception) -> str:
+    code = getattr(exc, "code", None)
+    if callable(code):
+        try:
+            name = getattr(code(), "name", "")
+        except Exception:
+            name = ""
+        if name in CD2_RPC_ERROR_MESSAGES:
+            details = exc.details() if callable(getattr(exc, "details", None)) else ""
+            if name in {"NOT_FOUND", "PERMISSION_DENIED"} and details:
+                return f"{CD2_RPC_ERROR_MESSAGES[name]}（{details}）"
+            return CD2_RPC_ERROR_MESSAGES[name]
+        if name:
+            details = exc.details() if callable(getattr(exc, "details", None)) else ""
+            return f"CD2 返回错误 {name}：{details}" if details else f"CD2 返回错误 {name}"
     text = str(exc)
     lowered = text.lower()
-    if "unimplemented" in lowered or "unimplemented" in text:
-        return "当前 CD2 服务不支持该 API，已回退兼容轮询"
-    if "unauthenticated" in lowered or "invalid login" in lowered:
-        return "CD2 认证失败：请检查认证方式、API Token 或用户名密码"
-    if "permission" in lowered or "denied" in lowered:
-        return "CD2 权限不足：请检查 API Token 是否具备读取传输任务权限"
-    if "unavailable" in lowered or "failed to connect" in lowered:
-        return "CD2 API 地址不可达：请检查地址、端口和容器网络"
+    for name, words in (
+        ("UNIMPLEMENTED", ("unimplemented",)),
+        ("UNAUTHENTICATED", ("unauthenticated", "invalid login")),
+        ("DEADLINE_EXCEEDED", ("deadline_exceeded", "deadline exceeded")),
+        ("PERMISSION_DENIED", ("permission_denied", "permission denied")),
+        ("UNAVAILABLE", ("unavailable", "failed to connect")),
+    ):
+        if any(word in lowered for word in words):
+            return CD2_RPC_ERROR_MESSAGES[name]
     return text
+
+
+# Every CD2 call gets a time limit, so a hung CD2 can never freeze scans or
+# page actions. Only the PushMessage stream stays open without one.
+CD2_RPC_TIMEOUT_SECONDS = 20
+CD2_LIST_TIMEOUT_SECONDS = 60
+CD2_STREAM_WITHOUT_TIMEOUT = ("/PushMessage",)
+
+if grpc is not None:
+    class _Cd2CallDetails(grpc.ClientCallDetails):
+        def __init__(self, details, timeout):
+            self.method = details.method
+            self.timeout = timeout
+            self.metadata = details.metadata
+            self.credentials = details.credentials
+            self.wait_for_ready = getattr(details, "wait_for_ready", None)
+            self.compression = getattr(details, "compression", None)
+
+    class Cd2CallGuard(grpc.UnaryUnaryClientInterceptor, grpc.UnaryStreamClientInterceptor):
+        """Adds the time limits and notices an expired login."""
+
+        def __init__(self, client):
+            self.client = client
+
+        @staticmethod
+        def _limited(details, seconds):
+            if details.timeout is not None or seconds is None:
+                return details
+            return _Cd2CallDetails(details, seconds)
+
+        def intercept_unary_unary(self, continuation, details, request):
+            call = continuation(self._limited(details, CD2_RPC_TIMEOUT_SECONDS), request)
+            try:
+                call.result()
+            except grpc.RpcError as exc:
+                if exc.code() == grpc.StatusCode.UNAUTHENTICATED:
+                    self.client.iso_login_expired = True
+            return call
+
+        def intercept_unary_stream(self, continuation, details, request):
+            method = str(details.method or "")
+            seconds = None if method.endswith(CD2_STREAM_WITHOUT_TIMEOUT) else CD2_LIST_TIMEOUT_SECONDS
+            return continuation(self._limited(details, seconds), request)
+
+
+def new_cd2_client(addr: str):
+    """The only way this app opens a CD2 connection: with time limits on every call."""
+    client = CloudDriveClient(addr, options=CD2_GRPC_CHANNEL_OPTIONS)
+    client.iso_login_expired = False
+    if grpc is not None and cd2_pb2_grpc is not None and hasattr(client, "channel"):
+        client.stub = cd2_pb2_grpc.CloudDriveFileSrvStub(grpc.intercept_channel(client.channel, Cd2CallGuard(client)))
+    return client
+
+
+def connect_cd2_client(cfg: Dict):
+    """Open and log in a new CD2 client. Returns (client, error message)."""
+    if not CloudDriveClient:
+        return None, "缺少 clouddrive2-client 依赖"
+    if not cfg.get("cd2_api_enabled"):
+        return None, "CD2 API 未启用"
+    addr = normalize_cd2_api_addr(cfg.get("cd2_api_addr"))
+    auth_mode = cd2_auth_mode_from_cfg(cfg)
+    username = str(cfg.get("cd2_api_username") or "").strip()
+    secret = str(cfg.get("cd2_api_password") or "")
+    if not addr or not secret:
+        return None, "CD2 认证信息不完整"
+    if auth_mode == "password" and not username:
+        return None, "CD2 缺少用户名"
+    client = None
+    try:
+        client = new_cd2_client(addr)
+        if auth_mode == "api_token":
+            client.jwt_token = secret
+        elif not client.authenticate(username, secret):
+            raise RuntimeError("CD2 认证失败：请检查用户名密码")
+        return client, ""
+    except Exception as exc:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+        return None, cd2_error_message(exc)
 
 
 def get_cd2_client(cfg: Dict):
@@ -3338,45 +3537,31 @@ def get_cd2_client(cfg: Dict):
     key = (addr, auth_mode, username, secret)
     with cd2_lock:
         cached = cd2_client_cache.get("client")
-        if cached is not None and cd2_client_cache.get("key") == key:
+        if cached is not None and cd2_client_cache.get("key") == key and not getattr(cached, "iso_login_expired", False):
             return cached
-        if cached is not None:
-            try:
-                cached.close()
-            except Exception:
-                pass
-        client = CloudDriveClient(addr, options=CD2_GRPC_CHANNEL_OPTIONS)
-        try:
-            if auth_mode == "api_token":
-                client.jwt_token = secret
-            elif not client.authenticate(username, secret):
-                client.close()
-                cd2_client_cache.update({
-                    "key": None,
-                    "client": None,
-                    "auth_mode": auth_mode,
-                    "last_error": "CD2 认证失败：请检查用户名密码",
-                    "checked_at": now(),
-                })
-                return None
-        except Exception as exc:
+    # Log in outside the lock: a slow CD2 must not hold up status snapshots.
+    # An expired login (password mode) is replaced here by a fresh one.
+    client, error = connect_cd2_client(cfg)
+    with cd2_lock:
+        stale = cd2_client_cache.get("client")
+        if client is not None and stale is not None and stale is not client and cd2_client_cache.get("key") == key \
+                and not getattr(stale, "iso_login_expired", False):
+            # Another thread connected meanwhile; keep theirs.
             try:
                 client.close()
             except Exception:
                 pass
-            cd2_client_cache.update({
-                "key": None,
-                "client": None,
-                "auth_mode": auth_mode,
-                "last_error": cd2_error_message(exc),
-                "checked_at": now(),
-            })
-            return None
+            return stale
+        if stale is not None:
+            try:
+                stale.close()
+            except Exception:
+                pass
         cd2_client_cache.update({
-            "key": key,
+            "key": key if client is not None else None,
             "client": client,
             "auth_mode": auth_mode,
-            "last_error": None,
+            "last_error": None if client is not None else error,
             "checked_at": now(),
         })
         return client
@@ -3479,11 +3664,9 @@ def cd2_pending_source_task(candidate: Path, cd2_status: Optional[Dict], cfg: Op
             continue
         if cd2_task_source_matches_candidate(task.get("source"), candidate, cfg):
             return task
-    for task in cd2_status.get("downloads", []) or []:
-        if is_download_done(task):
-            continue
-        if cd2_task_source_matches_candidate(task.get("path"), candidate, cfg):
-            return task
+    # CD2's download list is files being read through the mount (a player, a
+    # NAS indexer). Reading says nothing about whether a folder is complete,
+    # so only copy tasks hold a source back.
     return None
 
 
@@ -3507,11 +3690,8 @@ def source_readiness_blocker(source: Path, source_size: int, cd2_status: Optiona
     if not structure_ready:
         return "waiting_partial", structure_reason, None
     if not ignore_cd2_tasks:
-        if cd2_status and cd2_status.get("connected") and (
-            cd2_status.get("copy_tasks_complete") is False
-            or cd2_status.get("download_tasks_complete") is False
-        ):
-            return "waiting_partial", "CD2 复制/下载任务列表读取不完整，暂不执行封装", None
+        if cd2_status and cd2_status.get("connected") and cd2_status.get("copy_tasks_complete") is False:
+            return "waiting_partial", "CD2 复制任务列表读取不完整，暂不执行封装", None
         pending_task = cd2_pending_source_task(source, cd2_status, cfg)
         group = disc_group_root(source, cfg) if cfg else None
         if not pending_task and group is not None:
@@ -3552,17 +3732,19 @@ def fetch_cd2_downloads(client):
         current = int_attr(download, "totalBufferUsed")
         percent = progress_percent(current, total)
         path = getattr(download, "filePath", "") or ""
+        error = getattr(download, "lastDownloadError", "") or ""
+        # DownloadFileInfo has no status field: a listed file is being read.
         info = {
             "kind": "download",
             "key": path,
             "path": path,
-            "status": extract_task_status(download),
+            "status": "error" if error else "downloading",
             "current": current,
             "total": total,
             "percent": percent,
             "bytes_per_second": float_attr(download, "bytesPerSecond"),
-            "detail": getattr(download, "detailDownloadInfo", "") or "",
-            "error": getattr(download, "lastDownloadError", "") or "",
+            "detail": getattr(download, "detailDownloadInfo", "") or "；".join(getattr(download, "process", []) or []),
+            "error": error,
             "summary": f"{format_size(current)} / {format_size(total)}",
         }
         info["done"] = is_download_done(info)
@@ -3656,12 +3838,17 @@ def cd2_disconnected_status(cfg: Dict, status: Dict, message: str):
     return cd2_error_status(cfg, status, message)
 
 
-def record_cd2_upload_queue_failure(message: str) -> None:
+def remember_cd2_failure(cfg: Dict, status: Dict, message: str):
+    """A failed read is reused like a successful one until the next poll, so an
+    unreachable CD2 is retried once per poll interval, not on every call."""
     with cd2_lock:
         cd2_client_cache["last_error"] = message
         cd2_client_cache["checked_at"] = now()
+    upload_map, status = cd2_disconnected_status(cfg, status, message)
+    with cd2_lock:
         cd2_client_cache["upload_map"] = {}
-        cd2_client_cache["upload_status"] = None
+        cd2_client_cache["upload_status"] = dict(status)
+    return upload_map, status
 
 
 def build_cd2_upload_info(upload) -> Dict:
@@ -3777,17 +3964,11 @@ def fetch_cd2_uploads(cfg: Dict):
         return cd2_disconnected_status(cfg, status, f"CD2 缺少{secret_label}")
     client = get_cd2_client(cfg)
     if client is None:
-        return cd2_disconnected_status(
-            cfg,
-            status,
-            cd2_client_cache.get("last_error") or "CD2 API 未连接",
-        )
+        return remember_cd2_failure(cfg, status, cd2_client_cache.get("last_error") or "CD2 API 未连接")
     queue_errors = []
     upload_pages, upload_queue_complete, upload_error = fetch_cd2_upload_pages(client)
     if not upload_pages:
-        message = upload_error or "CD2 上传队列为空"
-        record_cd2_upload_queue_failure(message)
-        return cd2_disconnected_status(cfg, status, message)
+        return remember_cd2_failure(cfg, status, upload_error or "CD2 上传队列为空")
     if upload_error:
         queue_errors.append(upload_error)
     download_tasks_complete = hasattr(client, "get_download_file_list")
@@ -4291,19 +4472,27 @@ def upload_control_payload(cfg: Dict, snapshot_state: Optional[Dict] = None) -> 
         "last_checked_at", "last_error", "queue_complete", "pending_upload_count", "owned_paused_count",
     )})
     age = time.time() - float(runtime.get("checked_timestamp") or 0)
-    desired["remote_pause_confirmed"] = bool(desired["effective_paused"] and runtime.get("binding") == upload_control_binding(cfg) and runtime.get("remote_pause_confirmed") and 0 <= age < 10)
+    desired["remote_pause_confirmed"] = bool(desired["effective_paused"] and runtime.get("binding") == upload_control_binding(cfg) and runtime.get("remote_pause_confirmed") and 0 <= age < UPLOAD_CONTROL_CONFIRMED_FRESH_SECONDS)
     desired["owned_paused_count"] = int(desired.get("owned_paused_count") or 0)
     desired["pending_upload_count"] = int(desired.get("pending_upload_count") or 0)
     return desired
 
 
+UPLOAD_CONTROL_CONFIRMED_RECHECK_SECONDS = 15
+# Set when CD2 reports an upload change: the next pause check reads the queue at once.
+upload_control_recheck = threading.Event()
+UPLOAD_CONTROL_CONFIRMED_FRESH_SECONDS = 45
+UPLOAD_CONTROL_CLOCK_FIELDS = {"last_checked_at", "checked_timestamp"}
+
+
 def save_upload_control_runtime(**updates) -> None:
     with lock:
         control = state.setdefault("cd2", {}).setdefault("upload_control", {})
-        if all(control.get(key) == value for key, value in updates.items()):
-            return
+        changed = {key for key, value in updates.items() if control.get(key) != value}
         control.update(updates)
-        save_state_locked()
+        # A new check time alone is for the page; it is not worth a disk write.
+        if changed - UPLOAD_CONTROL_CLOCK_FIELDS:
+            save_state_locked()
 
 
 def fetch_upload_control_queue(client):
@@ -4375,6 +4564,21 @@ def reconcile_upload_control(cfg: Dict) -> Dict:
         if not desired["effective_paused"] and not owned:
             save_upload_control_runtime(remote_pause_confirmed=False, pending_upload_count=0, owned_paused_count=0, last_error=None)
             return upload_control_payload(cfg)
+        owned_at_start = copy.deepcopy(owned)
+        if desired["effective_paused"]:
+            # Once every upload of ours is confirmed paused, re-read the CD2
+            # queue every 15 seconds instead of every 2: this app starts no
+            # new upload while paused.
+            with lock:
+                runtime = dict(state.get("cd2", {}).get("upload_control") or {})
+                # A write to the mount that began before the pause still ends in
+                # a new upload: keep the 2-second checks until it is done.
+                writing = (((state.get("active") or {}).get("progress") or {}).get("phase") in {"transfer", "transfer_verify", "refresh_cd2_dir"})
+            recheck_now = upload_control_recheck.is_set()
+            upload_control_recheck.clear()
+            if not writing and not recheck_now and runtime.get("binding") == binding and runtime.get("remote_pause_confirmed") \
+                    and 0 <= time.time() - float(runtime.get("checked_timestamp") or 0) < UPLOAD_CONTROL_CONFIRMED_RECHECK_SECONDS:
+                return upload_control_payload(cfg)
         try:
             if cd2_status_poll_disabled():
                 raise RuntimeError("本地预览已暂停 CD2 状态轮询，远端暂停状态未确认")
@@ -4440,7 +4644,8 @@ def reconcile_upload_control(cfg: Dict) -> Dict:
                 owned = copy.deepcopy(state["cd2"]["upload_control_owned"].get(binding) or {})
                 if not desired["effective_paused"]:
                     pending = len(owned)
-                save_state_locked()
+                if owned != owned_at_start:
+                    save_state_locked()
             save_upload_control_runtime(
                 binding=binding,
                 last_checked_at=beijing_now().isoformat(timespec="seconds"), checked_timestamp=time.time(),
@@ -4470,14 +4675,22 @@ def require_upload_allowed(cfg: Dict) -> None:
 
 
 def upload_control_loop() -> None:
+    last_error = ""
     while True:
         try:
             cfg = load_config()
             control = reconcile_upload_control(cfg)
             if worker_started and cfg.get("enabled") and not control["effective_paused"] and not env_flag_enabled("ISO_PACKER_DISABLE_WORKER"):
-                threading.Thread(target=resume_deferred_uploads, args=(cfg,), daemon=True).start()
-        except Exception:
-            pass
+                with lock:
+                    deferred = any(item.get("status") == "waiting_upload_window" for item in state.get("items", {}).values())
+                if deferred and not deferred_upload_lock.locked():
+                    threading.Thread(target=resume_deferred_uploads, args=(cfg,), daemon=True).start()
+            last_error = ""
+        except Exception as exc:
+            message = f"上传暂停控制出错：{cd2_error_message(exc)}"
+            if message != last_error:
+                log(message)
+                last_error = message
         time.sleep(2)
 
 
@@ -6327,6 +6540,11 @@ def previous_upload_pending(cfg: Dict) -> Optional[str]:
                      if item.get("status") == "waiting_cd2_upload"), None)
 
 
+def request_scan() -> None:
+    """Ask the scanner loop for a scan now instead of starting a second one."""
+    scan_wakeup.set()
+
+
 def scanner_loop() -> None:
     while True:
         cfg = load_config()
@@ -6336,10 +6554,22 @@ def scanner_loop() -> None:
                 scan_once(cfg)
         except Exception as exc:
             log(f"扫描异常: {exc}")
-        time.sleep(interval)
+        scan_wakeup.wait(interval)
+        scan_wakeup.clear()
 
 
 def scan_once(cfg: Dict) -> None:
+    # One scan at a time; a request during a scan is served by the next pass.
+    if not scan_lock.acquire(blocking=False):
+        request_scan()
+        return
+    try:
+        _scan_once(cfg)
+    finally:
+        scan_lock.release()
+
+
+def _scan_once(cfg: Dict) -> None:
     watch_dir = Path(cfg["watch_dir"]).expanduser().resolve()
     output_dir = Path(cfg["output_dir"]).expanduser().resolve()
     stable_seconds = max(30, int(cfg.get("stable_seconds", 180)))
@@ -7264,33 +7494,7 @@ def release_calendar_payload() -> Dict:
 
 def create_isolated_cd2_client(cfg: Dict):
     """Create a short-lived CD2 client without replacing the shared queue client."""
-    if not CloudDriveClient:
-        return None, "缺少 clouddrive2-client 依赖"
-    if not cfg.get("cd2_api_enabled"):
-        return None, "CD2 API 未启用"
-    addr = normalize_cd2_api_addr(cfg.get("cd2_api_addr"))
-    auth_mode = cd2_auth_mode_from_cfg(cfg)
-    username = str(cfg.get("cd2_api_username") or "").strip()
-    secret = str(cfg.get("cd2_api_password") or "")
-    if not addr or not secret:
-        return None, "CD2 认证信息不完整"
-    if auth_mode == "password" and not username:
-        return None, "CD2 缺少用户名"
-    client = None
-    try:
-        client = CloudDriveClient(addr, options=CD2_GRPC_CHANNEL_OPTIONS)
-        if auth_mode == "api_token":
-            client.jwt_token = secret
-        elif not client.authenticate(username, secret):
-            raise RuntimeError("CD2 认证失败：请检查用户名密码")
-        return client, ""
-    except Exception as exc:
-        if client is not None:
-            try:
-                client.close()
-            except Exception:
-                pass
-        return None, cd2_error_message(exc)
+    return connect_cd2_client(cfg)
 
 
 def cd2_push_status_snapshot() -> Dict:
@@ -7346,12 +7550,15 @@ def cd2_push_event_from_message(message) -> Dict:
 def record_cd2_push_event(message, cfg: Optional[Dict] = None) -> Dict:
     event = cd2_push_event_from_message(message)
     cfg = cfg or current_upload_control_config()
+    if event.get("upload_changes"):
+        upload_control_recheck.set()
     with lock:
         # Bind at receipt time. Events received before a claim are diagnostic
         # only and must never be replayed against a later generation.
         changes = event.get("upload_changes") or []
         candidates = [(source, item) for source, item in state.get("items", {}).items()
                       if item.get("status") in {"running", "transferring", "refreshing_cd2_dir", "waiting_cd2_upload"}]
+        claims_before = json.dumps([item.get("cd2_upload_claim") for _, item in candidates], sort_keys=True, default=str)
         for source, item in candidates:
             claim = item.get("cd2_upload_claim") or {}
             # Nonterminal records establish this generation's upload key.
@@ -7388,13 +7595,18 @@ def record_cd2_push_event(message, cfg: Optional[Dict] = None) -> Dict:
             "recent_events": recent[-CD2_PUSH_EVENT_LIMIT:],
             "last_error": None,
         })
-        save_state_locked()
+        # Only upload evidence must survive a restart; the event list is for
+        # the page and goes to disk with the next save.
+        if json.dumps([item.get("cd2_upload_claim") for _, item in candidates], sort_keys=True, default=str) != claims_before:
+            save_state_locked()
     return event
 
 
 def set_cd2_push_status(**updates) -> None:
     with lock:
         push = state.setdefault("cd2", {}).setdefault("push", {})
+        if all(push.get(key) == value for key, value in updates.items()):
+            return
         push.update(updates)
         save_state_locked()
 
@@ -7413,19 +7625,21 @@ def cd2_push_path_is_watched(path: str, cfg: Dict) -> bool:
 
 
 def schedule_cd2_push_recheck(cfg: Dict, event: Dict) -> None:
-    global cd2_push_scan_timer
     kind = "files" if event.get("type") == "FILE_SYSTEM_CHANGE" else "tasks"
     path = event.get("path") or event.get("new_path") or ""
     if kind == "files" and not cd2_push_path_is_watched(path, cfg):
         return
     with cd2_push_lock:
-        if cd2_push_scan_timer is not None and cd2_push_scan_timer.is_alive():
+        # Transfer and file events wait separately: a pending 60-second file
+        # check must not swallow an upload-finished event, nor the reverse.
+        pending = cd2_push_scan_timers.get(kind)
+        if pending is not None and pending.is_alive():
             return
 
         def run_recheck():
-            global cd2_push_scan_timer
             with cd2_push_lock:
-                cd2_push_scan_timer = None
+                if cd2_push_scan_timers.get(kind) is timer:
+                    cd2_push_scan_timers.pop(kind, None)
             try:
                 current_cfg = current_upload_control_config(cfg)
                 recheck_waiting_cd2_uploads(current_cfg)
@@ -7433,18 +7647,18 @@ def schedule_cd2_push_recheck(cfg: Dict, event: Dict) -> None:
                     if not env_flag_enabled("ISO_PACKER_DISABLE_WORKER") and current_cfg.get("enabled"):
                         if path and current_cfg.get("cd2_refresh_enabled"):
                             refresh_cd2_directory(current_cfg, path, "push_message")
-                        scan_once(current_cfg)
+                        request_scan()
             except Exception as exc:
                 log(f"CD2 PushMessage 复查失败: {cd2_error_message(exc)}")
 
         # A burst of file changes (a disc being pulled) becomes one check.
-        cd2_push_scan_timer = threading.Timer(CD2_FILE_CHANGE_DELAY_SECONDS if kind == "files" else 1.0, run_recheck)
-        cd2_push_scan_timer.daemon = True
-        cd2_push_scan_timer.start()
+        timer = threading.Timer(CD2_FILE_CHANGE_DELAY_SECONDS if kind == "files" else 1.0, run_recheck)
+        timer.daemon = True
+        cd2_push_scan_timers[kind] = timer
+        timer.start()
 
 
 def stop_cd2_push_listener() -> None:
-    global cd2_push_scan_timer
     with cd2_push_lock:
         stop_event = cd2_push_listener.get("stop_event")
         client = cd2_push_listener.get("client")
@@ -7456,9 +7670,9 @@ def stop_cd2_push_listener() -> None:
             except Exception:
                 pass
         cd2_push_listener.update({"stop_event": None, "client": None, "config_key": None, "ready_event": None})
-        if cd2_push_scan_timer is not None:
-            cd2_push_scan_timer.cancel()
-            cd2_push_scan_timer = None
+        for timer in cd2_push_scan_timers.values():
+            timer.cancel()
+        cd2_push_scan_timers.clear()
     set_cd2_push_status(connected=False, running=False)
 
 
@@ -7496,8 +7710,8 @@ def cd2_push_listener_loop(cfg: Dict, stop_event: threading.Event) -> None:
                     if cd2_push_listener.get("stop_event") is stop_event and ready is not None:
                         ready.set()
                 if event["type"] == "FORCE_EXIT":
-                    set_cd2_push_status(connected=False, last_error="CD2 PushMessage 收到 FORCE_EXIT，等待重新认证")
-                    stop_event.set()
+                    # CD2 ended this session (restart, re-login): reconnect below.
+                    set_cd2_push_status(connected=False, last_error="CD2 结束了推送连接，正在重新连接")
                     break
                 schedule_cd2_push_recheck(cfg, event)
         except Exception as exc:
@@ -7596,6 +7810,13 @@ def candidate_scan_timeout_payload(cfg: Dict, config_key, message: str = "CD2 �
     return payload
 
 
+def fresh_candidate_pull_status(cfg: Dict, candidate: Dict) -> Dict:
+    fresh = {key: value for key, value in candidate.items() if not key.startswith("pull_") and key not in {"local_path", "skip_reason"}}
+    fresh.update(cd2_remote_candidate_status(cfg, fresh.get("path") or ""))
+    fresh["skip_reason"] = cd2_remote_candidate_skip_reason(fresh, cfg)
+    return fresh
+
+
 def controlled_cd2_remote_candidates(
     cfg: Dict,
     force_refresh: bool = False,
@@ -7614,7 +7835,10 @@ def controlled_cd2_remote_candidates(
             and time.monotonic() - float(last_success.get("completed_monotonic") or 0) < CD2_CANDIDATE_SCAN_CACHE_SECONDS
         ):
             payload = dict(last_success.get("payload") or {})
-            payload["candidates"] = list(payload.get("candidates") or [])
+            # The folder list may be reused for 30 seconds; the pull state of
+            # each candidate is always read fresh.
+            payload["candidates"] = [fresh_candidate_pull_status(cfg, candidate) for candidate in payload.get("candidates") or []]
+            payload["summary"] = cd2_remote_candidate_summary(payload["candidates"])
             payload["cache_hit"] = True
             return payload
         event = threading.Event()
@@ -7948,7 +8172,7 @@ def process_web_request():
 
 
 def start_worker_once():
-    global worker_started
+    global worker_started, scanner_thread
     if worker_started:
         return
     with worker_lock:
@@ -7969,8 +8193,8 @@ def start_worker_once():
             Path(raw_path).expanduser().mkdir(parents=True, exist_ok=True)
         cleanup_interrupted_output_partials(cfg)
         recover_interrupted_task()
-        t = threading.Thread(target=scanner_loop, daemon=True)
-        t.start()
+        scanner_thread = threading.Thread(target=scanner_loop, name="scanner", daemon=True)
+        scanner_thread.start()
         worker_started = True
 
 
@@ -8206,7 +8430,11 @@ def settings():
     Path(cfg.get("cd2_mount_root", DEFAULT_CONFIG["cd2_mount_root"])).expanduser().mkdir(parents=True, exist_ok=True)
     log("设置已保存")
     if request.form.get("scan"):
-        threading.Thread(target=scan_once, args=(cfg,), daemon=True).start()
+        if scanner_thread is not None and scanner_thread.is_alive():
+            request_scan()
+        else:
+            # Preview mode has no scanner loop: scan once on request.
+            threading.Thread(target=scan_once, args=(cfg,), daemon=True).start()
     return redirect(url_for("settings", saved=1))
 
 
@@ -8214,19 +8442,25 @@ def settings():
 def api_cd2_test():
     cfg = load_config()
     apply_cd2_api_form(cfg, request.form)
-    close_cd2_client()
-    _, status = fetch_cd2_uploads(cfg)
-    if status.get("connected"):
-        return jsonify({
-            "ok": True,
-            "message": status.get("human") or "CD2 连接成功",
-            "status": status,
-        })
-    return jsonify({
-        "ok": False,
-        "message": status.get("human") or status.get("last_error") or "CD2 连接失败",
-        "status": status,
-    }), 400
+    # Test the unsaved form values on a connection of its own: the running
+    # upload checks keep using the saved settings.
+    client, error = create_isolated_cd2_client(cfg)
+    if client is None:
+        return jsonify({"ok": False, "message": error or "CD2 连接失败"}), 400
+    try:
+        pages, complete, page_error = fetch_cd2_upload_pages(client)
+        if not pages:
+            return jsonify({"ok": False, "message": page_error or "CD2 连接失败"}), 400
+        count = int(getattr(pages[0], "totalCount", 0) or 0)
+        message = f"CD2 连接成功，上传队列里有 {count} 项" if count else "CD2 连接成功，上传队列为空"
+        if not complete:
+            message = f"{message}（{page_error or '上传队列没读全'}）"
+        return jsonify({"ok": True, "message": message})
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
 
 
 @app.route("/api/cd2/diagnostics")
@@ -8244,16 +8478,19 @@ def api_cd2_directories():
     path = "/" if raw_path in {DIRECTORY_PICKER_ROOT, "/"} else normalize_path_text(raw_path)
     if not cfg.get("cd2_api_enabled"):
         return jsonify({"ok": False, "message": "CD2 API 未启用"}), 400
-    client = get_cd2_client(cfg)
+    # The form may hold unsaved values: browse on a connection of its own.
+    client, error = create_isolated_cd2_client(cfg)
     if client is None:
-        return jsonify({"ok": False, "message": cd2_client_cache.get("last_error") or "CD2 API 未连接"}), 400
-    if not hasattr(client, "get_sub_files"):
-        return jsonify({"ok": False, "message": "当前 clouddrive2-client 不支持目录浏览"}), 400
-
+        return jsonify({"ok": False, "message": error or "CD2 API 未连接"}), 400
     try:
         children = list_cd2_sub_files(client, path, force_refresh=False)
     except Exception as exc:
         return jsonify({"ok": False, "message": f"无法读取 CD2 目录: {cd2_error_message(exc)}"}), 400
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
 
     entries = []
     for child in children:

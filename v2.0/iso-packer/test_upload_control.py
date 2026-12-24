@@ -166,6 +166,17 @@ class UploadControllerTests(unittest.TestCase):
         app.reconcile_upload_control(self.cfg)
         self.client.uploads["later"] = {"destPath": "/115/mkiso/Later.iso", "statusEnum": 3}
         self.client.uploads["nas-later"] = {"destPath": "/115/nas/Later.iso", "statusEnum": 3}
+        app.upload_control_recheck.set()  # CD2 reported the new uploads
+        app.reconcile_upload_control(self.cfg)
+        self.assertEqual(self.client.pause_calls[-1], ["later"])
+
+    def test_confirmed_pause_reads_the_queue_every_15_seconds_without_news(self):
+        app.reconcile_upload_control(self.cfg)
+        self.client.uploads["later"] = {"destPath": "/115/mkiso/Later.iso", "statusEnum": 3}
+        app.upload_control_recheck.clear()
+        app.reconcile_upload_control(self.cfg)
+        self.assertNotIn(["later"], self.client.pause_calls)
+        app.state["cd2"]["upload_control"]["checked_timestamp"] -= app.UPLOAD_CONTROL_CONFIRMED_RECHECK_SECONDS
         app.reconcile_upload_control(self.cfg)
         self.assertEqual(self.client.pause_calls[-1], ["later"])
 

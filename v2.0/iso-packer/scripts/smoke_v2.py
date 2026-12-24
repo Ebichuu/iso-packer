@@ -27,6 +27,12 @@ ROOT = Path(__file__).resolve().parents[1]
 class FakeCd2Client:
     copy_calls = []
 
+    def get_upload_file_list(self, get_all=False, items_per_page=100, page_number=0):
+        return SimpleNamespace(uploadFiles=[], totalCount=0)
+
+    def close(self):
+        pass
+
     def copy_file_safe(self, source_paths, dest_dir, **_kwargs):
         call = {
             "sources": list(source_paths or []),
