@@ -25,3 +25,6 @@ iso-packer-v2/
 *.tmp
 *.bak
 *.backup
+
+# Tailwind build tools (scripts/build_css.sh)
+node_modules/

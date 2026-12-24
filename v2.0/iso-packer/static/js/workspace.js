@@ -439,7 +439,7 @@
         current.task_started_at
       );
       rows.push({
-        name: source.split(/[\\/]/).filter(Boolean).pop() || "当前任务",
+        name: ((status && status.state && status.state.items && status.state.items[source]) || {}).display_name || source.split(/[\\/]/).filter(Boolean).pop() || "当前任务",
         source,
         output_iso: current.output_iso || current.target || "--",
         phase: current.phase || current.status || "running",
@@ -478,7 +478,7 @@
         item.first_seen
       );
       rows.push({
-        name: source.split(/[\\/]/).filter(Boolean).pop() || item.name || "ISO 任务",
+        name: item.display_name || source.split(/[\\/]/).filter(Boolean).pop() || item.name || "ISO 任务",
         source,
         output_iso: itemOutputPath(item),
         phase,

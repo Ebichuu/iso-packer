@@ -25,9 +25,9 @@ echo.
 
 REM 检查依赖
 echo [信息] 检查依赖...
-python -c "import flask, clouddrive2_client" >nul 2>&1
+python -c "import flask, clouddrive2_client, waitress" >nul 2>&1
 if errorlevel 1 (
-    echo [警告] 依赖不完整，正在安装 Flask 和 CloudDrive2 客户端...
+    echo [警告] 依赖不完整，正在安装依赖...
     python -m pip install -r ..\requirements.txt
     if errorlevel 1 exit /b 1
 )

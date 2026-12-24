@@ -908,12 +908,18 @@ def run_smoke(keep: bool = False) -> Path:
         else:
             os.environ["ISO_PACKER_DISABLE_AUTH"] = previous_disable_auth
 
+        response = client.get("/login")
+        password_file = data_dir / "initial_password.txt"
+        require(password_file.exists(), "first start did not write a random login password")
+        require("首次登录" in response.get_data(as_text=True), "login page does not say where the first password is")
+        response = client.post("/login", data={"web_password": "wrong", "next": "/"})
+        require(response.status_code == 200, f"wrong password returned {response.status_code}")
         response = client.post(
             "/login",
-            data={"web_password": "pw", "web_password_confirm": "pw", "next": "/"},
+            data={"web_password": password_file.read_text(encoding="utf-8").strip(), "next": "/"},
             follow_redirects=True,
         )
-        require(response.status_code == 200, f"first setup failed: {response.status_code}")
+        require(response.status_code == 200, f"first login failed: {response.status_code}")
 
         save_test_settings(client, data_dir)
         verify_status_payload(client)

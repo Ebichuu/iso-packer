@@ -63,6 +63,7 @@ class AntiBanUploadTests(unittest.TestCase):
             (candidate / "BDMV" / folder).mkdir(parents=True)
         for name in ("index.bdmv", "MovieObject.bdmv"):
             (candidate / "BDMV" / name).write_bytes(b"disc")
+        (candidate / "BDMV" / "STREAM" / "00000.m2ts").write_bytes(b"video")
         key = str(candidate.resolve())
         self.data["items"][key] = {"status": "ready", "last_changed": "2000-01-01 00:00:00"}
         for name, value in {"fetch_cd2_uploads": lambda _cfg: ({}, {"connected": True}),
