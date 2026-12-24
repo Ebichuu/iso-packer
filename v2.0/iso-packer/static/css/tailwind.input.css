@@ -1,0 +1,4 @@
+/* 页面样式的来源。改了模板或 static/js 里的样式类后运行 scripts/build_css.sh 重新生成 app.css 并提交。 */
+@import "tailwindcss" source(none);
+@source "../../templates";
+@source "../js";

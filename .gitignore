@@ -53,3 +53,6 @@ v2.0-HTML/
 # Archived / duplicate experiments
 AutoISO/
 iso-packer-v2/
+
+# Tailwind build tools (scripts/build_css.sh)
+node_modules/

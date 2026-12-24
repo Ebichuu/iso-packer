@@ -176,7 +176,11 @@ class ProcessWorkerTests(unittest.TestCase):
             app._process_worker = self.worker
             self.wait_until(lambda: self.worker.status()["startup_complete"], "authenticated worker failed to start")
             client = app.app.test_client()
-            response = client.post("/login", data={"web_password": "test-password", "web_password_confirm": "test-password"})
+            with client.get("/static/css/app.css") as stylesheet:
+                self.assertEqual(stylesheet.status_code, 200)
+            self.assertEqual(client.post("/login", data={"web_password": "wrong"}).status_code, 200)
+            password = (self.root / "initial_password.txt").read_text(encoding="utf-8").strip()
+            response = client.post("/login", data={"web_password": password})
             self.assertEqual(response.status_code, 302)
             self.assertTrue(any(header.startswith("session=") for header in response.headers.getlist("Set-Cookie")))
             self.assertEqual(client.get("/api/status").status_code, 200)

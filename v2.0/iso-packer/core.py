@@ -296,6 +296,7 @@ def status_label(status: str) -> str:
         "transfer_done": "已交给 CD2",
         "transfer_failed": "转移失败",
         "removed": "源已移除",
+        "disc_group": "多碟文件夹（每张碟单独封装）",
     }
     return labels.get(status or "", status or "未知")
 

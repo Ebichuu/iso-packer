@@ -80,6 +80,17 @@ def ensure_app_dir() -> None:
 
 app = Flask(__name__)
 app.secret_key = secrets.token_urlsafe(32)
+# Cross-site form posts must not carry the login cookie.
+app.config.update(SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_HTTPONLY=True)
+INITIAL_PASSWORD_FILE = "initial_password.txt"
+CLIENT_ADDR_HEADER = "X-Iso-Packer-Client-Addr"
+LOGIN_FAILURE_LIMIT = 5
+LOGIN_FAILURE_WINDOW_SECONDS = 15 * 60
+login_failures: Dict[str, list] = {}
+login_failure_lock = threading.Lock()
+_config_cache = {"key": None, "cfg": None}
+ACTIVE_PROGRESS_SAVE_SECONDS = 15
+_active_progress_saved = {"phase": None, "at": 0.0}
 config_lock = threading.RLock()
 log_lock = threading.RLock()
 _process_config = None
@@ -278,6 +289,10 @@ def file_browser_disc_type(path: Path) -> str:
     for child in children:
         if looks_like_disc_structure_dir(child):
             return child.name.upper()
+    discs = find_disc_roots(path)
+    if len(discs) > 1:
+        disc_dir = disc_dir_of_root(discs[0])
+        return disc_dir.name.upper() if disc_dir else ""
     if len(children) == 1:
         try:
             for grandchild in children[0].iterdir():
@@ -390,10 +405,11 @@ def file_browser_item_for_path(path: Path, lookup: Dict[str, Dict], cfg: Dict, r
 def file_browser_existing_iso_target(path: Path, cfg: Dict) -> str:
     targets: list[Path] = []
     output_dir = Path(str((cfg or {}).get("output_dir") or DEFAULT_CONFIG["output_dir"])).expanduser()
-    targets.append(iso_path_for(path, output_dir))
+    local_target = iso_path_for(path, output_dir, cfg or None)
+    targets.append(local_target)
     cd2_target = normalize_path_text((cfg or {}).get("cd2_target_dir") or "")
     if cd2_target:
-        targets.append(Path(cd2_target).expanduser() / f"{safe_filename(path.name)}.iso")
+        targets.append(Path(cd2_target).expanduser() / local_target.name)
     seen = set()
     for target in targets:
         key = normalize_path_text(str(target)).lower()
@@ -418,6 +434,19 @@ def file_browser_pack_payload(
 ) -> Dict:
     if not disc_type:
         return {}
+    discs = disc_group_roots(path) if check_existing and path.name.lower() not in DISC_STRUCTURE_DIRS else []
+    if discs:
+        packed_count = sum(
+            1 for disc in discs
+            if file_browser_pack_payload(disc, disc_type, lookup, cfg, check_existing, match_name).get("pack_state") == "packed"
+        )
+        return {
+            "pack_state": "packed" if packed_count == len(discs) else "unpacked",
+            "pack_label": f"已封装 {packed_count}/{len(discs)} 碟",
+            "pack_target": "",
+            "pack_task_status": "disc_group",
+            "pack_task_label": status_label("disc_group"),
+        }
     if path.name.lower() in DISC_STRUCTURE_DIRS:
         source_path = path.parent
     elif check_existing and looks_like_disc_structure_dir(path):
@@ -750,9 +779,9 @@ def prune_log_file() -> None:
 def log(message: str) -> None:
     line = f"[{now()}] {message}"
     with lock:
+        # Kept in memory; the next state save persists it. The log file below is the durable record.
         state.setdefault("events", []).append(line)
         state["events"] = state["events"][-200:]
-        save_state_locked()
     with log_lock:
         prune_log_file()
         ensure_app_dir()
@@ -876,7 +905,7 @@ def task_log_event(source: str, item: Dict) -> Dict:
         timestamp = parsed.strftime("%Y-%m-%d %H:%M:%S")
     elif (item or {}).get("first_seen"):
         timestamp = str(item.get("first_seen"))
-    name = item_display_name(source)
+    name = item_display_name(source, item)
     message = f"{status_label(status)} · {name}" if status else name
     detail = (item or {}).get("error") or (item or {}).get("failure_message") or (item or {}).get("warning") or ""
     if detail:
@@ -1037,10 +1066,83 @@ def logs_payload() -> Dict:
     }
 
 
+def write_text_atomic(path: Path, text: str) -> None:
+    """Write a temp file, flush it to disk, then swap it in: a crash leaves the old or the new file."""
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    tmp.replace(path)
+
+
+def announce(message: str) -> None:
+    """Startup notice for `docker logs` and the log file. Takes no app lock, so it is safe inside config_lock."""
+    line = f"[{now()}] {message}"
+    print(line, flush=True)
+    try:
+        ensure_app_dir()
+        with LOG_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+
+
+def set_aside_unreadable(path: Path, exc: Exception) -> Path:
+    """Keep an unreadable file under a new name so nothing overwrites it."""
+    kept = path.with_name(f"{path.name}.broken-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+    path.replace(kept)
+    announce(f"{path.name} 读取失败（{exc}），原文件已另存为 {kept.name}")
+    return kept
+
+
+def initial_password_path() -> Path:
+    return APP_DIR / INITIAL_PASSWORD_FILE
+
+
+def ensure_initial_password(cfg: Dict) -> bool:
+    """No login password yet: make a random one, so nobody can claim the console by visiting it first."""
+    if cfg.get("web_password_hash") or not auth_enabled(cfg):
+        return False
+    password = secrets.token_urlsafe(12)
+    cfg["web_password_hash"] = generate_password_hash(password)
+    path = initial_password_path()
+    write_text_atomic(path, password + "\n")
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+    print(f"[{now()}] 已随机生成登录密码：{password}（也保存在 {path}，在系统设置里改密码后这个文件会自动删除）", flush=True)
+    return True
+
+
+def remove_initial_password_file() -> None:
+    try:
+        initial_password_path().unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _config_file_key():
+    try:
+        stat = CONFIG_PATH.stat()
+    except OSError:
+        return None
+    return (str(CONFIG_PATH), stat.st_mtime_ns, stat.st_size)
+
+
 def load_config() -> Dict:
     global _process_config
     with config_lock:
-        cfg = _load_config_unlocked()
+        key = _config_file_key()
+        if key is not None and _config_cache["key"] == key:
+            cfg = copy.deepcopy(_config_cache["cfg"])
+        else:
+            cfg = _load_config_unlocked()
+            _config_cache["key"] = _config_file_key()
+            _config_cache["cfg"] = copy.deepcopy(cfg)
+        if ensure_initial_password(cfg):
+            save_config(cfg)
         _process_config = copy.deepcopy(cfg)
         return cfg
 
@@ -1053,11 +1155,16 @@ def _load_config_unlocked() -> Dict:
         cfg["cd2_remote_source_dirs_text"] = cd2_remote_source_dirs_to_text(cfg)
         if not cfg.get("web_secret_key"):
             cfg["web_secret_key"] = secrets.token_urlsafe(32)
+        ensure_initial_password(cfg)
         save_config(cfg)
         return cfg
     try:
         data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    except Exception:
+        if not isinstance(data, dict):
+            raise ValueError("内容不是 JSON 对象")
+    except Exception as exc:
+        set_aside_unreadable(CONFIG_PATH, exc)
+        announce("改用默认设置启动，请到系统设置重新填写；登录密码已重新随机生成")
         data = {}
     cfg = DEFAULT_CONFIG.copy()
     cfg.update({k: v for k, v in data.items() if k in DEFAULT_CONFIG})
@@ -1069,6 +1176,8 @@ def _load_config_unlocked() -> Dict:
     cfg["cd2_remote_source_dirs_text"] = cd2_remote_source_dirs_to_text(cfg)
     if not cfg.get("web_secret_key"):
         cfg["web_secret_key"] = secrets.token_urlsafe(32)
+        migrated = True
+    if ensure_initial_password(cfg):
         migrated = True
     if migrated:
         save_config(cfg)
@@ -1118,10 +1227,9 @@ def save_config(cfg: Dict) -> None:
     global _process_config
     with config_lock:
         ensure_app_dir()
-        tmp = CONFIG_PATH.with_suffix(".tmp")
         saved = {key: value for key, value in (cfg or {}).items() if key in DEFAULT_CONFIG}
-        tmp.write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(CONFIG_PATH)
+        write_text_atomic(CONFIG_PATH, json.dumps(saved, ensure_ascii=False, indent=2))
+        _config_cache["key"] = None
         _process_config = copy.deepcopy(cfg)
 
 
@@ -1146,10 +1254,12 @@ def load_state() -> None:
     if STATE_PATH.exists():
         try:
             loaded = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                state.update(loaded)
-        except Exception:
-            pass
+            if not isinstance(loaded, dict):
+                raise ValueError("内容不是 JSON 对象")
+            state.update(loaded)
+        except Exception as exc:
+            set_aside_unreadable(STATE_PATH, exc)
+            announce("任务记录从空白开始；监控目录里的原盘会重新扫描")
     if not isinstance(state.get("items"), dict):
         state["items"] = {}
     if not isinstance(state.get("cd2"), dict):
@@ -1162,9 +1272,7 @@ def load_state() -> None:
 
 def save_state_locked() -> None:
     ensure_app_dir()
-    tmp = STATE_PATH.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(STATE_PATH)
+    write_text_atomic(STATE_PATH, json.dumps(state, ensure_ascii=False, separators=(",", ":")))
 
 
 def set_app_secret(cfg: Dict) -> None:
@@ -1194,12 +1302,41 @@ def verify_login_password(cfg: Dict, password: str) -> bool:
     return bool(stored and check_password_hash(stored, password or ""))
 
 
-def update_password(cfg: Dict, password: str) -> None:
-    cfg["web_password_hash"] = generate_password_hash(password)
-    if not cfg.get("web_secret_key"):
-        cfg["web_secret_key"] = secrets.token_urlsafe(32)
-    save_config(cfg)
-    set_app_secret(cfg)
+def request_client_addr() -> str:
+    # The worker only receives requests through the Web process, which replaces this header.
+    if _worker_process_child:
+        return request.headers.get(CLIENT_ADDR_HEADER) or request.remote_addr or ""
+    return request.remote_addr or ""
+
+
+def _recent_login_failures(client: str) -> list:
+    cutoff = time.time() - LOGIN_FAILURE_WINDOW_SECONDS
+    recent = [at for at in login_failures.get(client, []) if at > cutoff]
+    if recent:
+        login_failures[client] = recent
+    else:
+        login_failures.pop(client, None)
+    return recent
+
+
+def login_locked_minutes(client: str) -> int:
+    with login_failure_lock:
+        recent = _recent_login_failures(client)
+        if len(recent) < LOGIN_FAILURE_LIMIT:
+            return 0
+        remaining = recent[-LOGIN_FAILURE_LIMIT] + LOGIN_FAILURE_WINDOW_SECONDS - time.time()
+        return max(1, int(remaining // 60) + 1)
+
+
+def record_login_failure(client: str) -> None:
+    with login_failure_lock:
+        _recent_login_failures(client)
+        login_failures.setdefault(client, []).append(time.time())
+
+
+def clear_login_failures(client: str) -> None:
+    with login_failure_lock:
+        login_failures.pop(client, None)
 
 
 def resolve_absolute_path(value: str) -> Path:
@@ -3359,12 +3496,12 @@ def cd2_pending_reason(task: Dict) -> str:
     return task.get("human") or "CD2 任务未完成"
 
 
-def source_readiness_blocker(source: Path, source_size: int, cd2_status: Optional[Dict] = None, cfg: Optional[Dict] = None, ignore_cd2_tasks: bool = False):
+def source_readiness_blocker(source: Path, source_size: int, cd2_status: Optional[Dict] = None, cfg: Optional[Dict] = None, ignore_cd2_tasks: bool = False, known_partial: Optional[bool] = None):
     if source_size < 0:
         return "receiving", "源目录仍在变化，文件暂不可读", None
     if source_size <= 0:
         return "receiving", "源目录为空或仍在接收中", None
-    if has_partial_files(source):
+    if known_partial if known_partial is not None else has_partial_files(source):
         return "waiting_partial", "检测到未完成临时文件", None
     structure_ready, structure_reason = disc_structure_ready(source)
     if not structure_ready:
@@ -3376,6 +3513,10 @@ def source_readiness_blocker(source: Path, source_size: int, cd2_status: Optiona
         ):
             return "waiting_partial", "CD2 复制/下载任务列表读取不完整，暂不执行封装", None
         pending_task = cd2_pending_source_task(source, cd2_status, cfg)
+        group = disc_group_root(source, cfg) if cfg else None
+        if not pending_task and group is not None:
+            # A task on the whole multi-disc folder covers this disc too.
+            pending_task = cd2_pending_source_task(group, cd2_status, cfg)
         if pending_task:
             return "waiting_partial", cd2_pending_reason(pending_task), pending_task
     return None, None, None
@@ -4657,6 +4798,53 @@ def tree_signature(path: Path) -> Optional[Dict]:
             "latest_mtime": latest_mtime, "entries_digest": digest.hexdigest()}
 
 
+def scan_source_tree(path: Path) -> tuple[int, Optional[Dict], bool]:
+    """One walk for the scanner: (size_of, tree_signature, has_partial_files) of the same tree.
+
+    Size is -1 and the signature None when the tree cannot be read completely, as each
+    of those functions reports on its own.
+    """
+    if not path.is_dir():
+        try:
+            return size_of(path), tree_signature(path), has_partial_files(path)
+        except OSError:
+            return -1, None, False
+    total = 0
+    partial = False
+    file_count = 0
+    dir_count = 0
+    latest_mtime = 0
+    digest = hashlib.sha256()
+
+    def observe(entry: Path, relative: str):
+        nonlocal latest_mtime
+        value = entry.stat()
+        latest_mtime = max(latest_mtime, value.st_mtime_ns)
+        digest.update(json.dumps([relative, value.st_size, value.st_mtime_ns], ensure_ascii=True).encode("utf-8"))
+        digest.update(b"\n")
+        return value
+
+    def walk_error(error):
+        raise error
+
+    try:
+        for root, dirs, files in os.walk(path, onerror=walk_error):
+            dirs[:] = sorted(d for d in dirs if d not in {"@eaDir", ".Trash", ".DS_Store"})
+            dir_count += len(dirs)
+            observe(Path(root), str(Path(root).relative_to(path)))
+            for filename in sorted(files):
+                entry = Path(root) / filename
+                total += observe(entry, str(entry.relative_to(path))).st_size
+                file_count += 1
+                if Path(filename).suffix.lower() in PARTIAL_EXTENSIONS:
+                    partial = True
+    except OSError:
+        return -1, None, partial
+    signature = {"file_count": file_count, "dir_count": dir_count,
+                 "latest_mtime": latest_mtime, "entries_digest": digest.hexdigest()}
+    return total, signature, partial
+
+
 def capture_source_guard(source: Path) -> Dict:
     return {"source_identity": cleanup_file_identity(source), "source_tree": tree_signature(source)}
 
@@ -4704,27 +4892,154 @@ def has_partial_files(path: Path) -> bool:
     return False
 
 
-def find_disc_dirs(path: Path) -> list[Path]:
-    if not path.is_dir():
-        return []
-    try:
-        children = list(path.iterdir())
-    except FileNotFoundError:
-        return []
-    disc_dirs = []
-    for child in children:
-        if child.is_dir() and child.name.lower() in DISC_STRUCTURE_DIRS:
-            disc_dirs.append(child)
-    for child in children:
-        if not child.is_dir():
-            continue
+DISC_ROOT_MAX_DEPTH = 3
+DISC_ROOT_SKIP_DIRS = {"@eadir", ".trash", "$recycle.bin"}
+DISC_NAME_MAX_BYTES = 230
+
+
+def disc_sort_key(name: str) -> tuple:
+    """Disc 2 before Disc 10."""
+    return tuple((0, int(part), "") if part.isdigit() else (1, 0, part.lower()) for part in re.split(r"(\d+)", name) if part)
+
+
+def find_disc_roots(path: Path, max_depth: int = DISC_ROOT_MAX_DEPTH) -> list[Path]:
+    """Playable roots under path: folders that directly hold BDMV or VIDEO_TS.
+
+    The search stops at a root, so a disc's own sub-folders are never taken for another disc.
+    Several roots in one folder (a TV season, a multi-disc set) are packed one ISO each.
+    """
+    roots: list[Path] = []
+
+    def walk(directory: Path, depth: int) -> None:
         try:
-            for grandchild in child.iterdir():
-                if grandchild.is_dir() and grandchild.name.lower() in DISC_STRUCTURE_DIRS:
-                    disc_dirs.append(grandchild)
-        except FileNotFoundError:
-            continue
-    return disc_dirs
+            children = sorted((child for child in directory.iterdir() if child.is_dir()), key=lambda child: disc_sort_key(child.name))
+        except OSError:
+            return
+        if any(child.name.lower() in DISC_STRUCTURE_DIRS for child in children):
+            roots.append(directory)
+            return
+        if depth >= max_depth:
+            return
+        for child in children:
+            if child.name.lower() in DISC_ROOT_SKIP_DIRS or child.name.startswith("."):
+                continue
+            walk(child, depth + 1)
+
+    if path.is_dir():
+        walk(path, 0)
+    return roots
+
+
+def disc_dir_of_root(root: Path) -> Optional[Path]:
+    try:
+        children = {child.name.lower(): child for child in root.iterdir() if child.is_dir()}
+    except OSError:
+        return None
+    return children.get("bdmv") or children.get("video_ts")
+
+
+def find_disc_dirs(path: Path) -> list[Path]:
+    """The BDMV / VIDEO_TS folder of every playable root under path."""
+    return [disc_dir for disc_dir in (disc_dir_of_root(root) for root in find_disc_roots(path)) if disc_dir]
+
+
+def disc_group_root(source: Path, cfg: Optional[Dict]) -> Optional[Path]:
+    """For one disc of a multi-disc folder (watch/Show.S01/Disc1): that folder (watch/Show.S01).
+
+    Every other task is a direct child of the watch folder, so the path alone tells them apart.
+    """
+    try:
+        watch = Path(cfg["watch_dir"]).expanduser().resolve()
+        rel = Path(source).expanduser().resolve().relative_to(watch)
+    except (KeyError, TypeError, ValueError, OSError):
+        return None
+    if len(rel.parts) < 2:
+        return None
+    return watch / rel.parts[0]
+
+
+def disc_group_roots(folder: Path) -> list[Path]:
+    """The discs of a multi-disc folder, or [] for anything else.
+
+    Once a folder has been seen with several discs it stays a multi-disc folder: after the
+    first discs are uploaded and removed, the last one must keep its name and its task.
+    """
+    roots = find_disc_roots(folder)
+    if len(roots) > 1:
+        return roots
+    if roots:
+        try:
+            key = str(folder.resolve())
+        except OSError:
+            return []
+        with lock:
+            if (state.get("items", {}).get(key) or {}).get("disc_group"):
+                return roots
+    return []
+
+
+def track_disc_group(group: Path, cd2_status: Optional[Dict]) -> Optional[Dict]:
+    """Keep the folder's own record (its CD2 pull) off the task list, where each disc shows instead.
+
+    Returns the folder's unfinished CD2 pull, which every disc waits for.
+    """
+    key = str(group)
+    with lock:
+        item = state.setdefault("items", {}).setdefault(key, {"first_seen": now()})
+        pending = cd2_recorded_pull_pending(item, cd2_status)
+        statuses = {disc.get("status") for disc in state["items"].values() if disc.get("disc_group_root") == key}
+        if statuses and statuses <= {"done", "transfer_done"}:
+            status = "done"
+        elif statuses and statuses <= TERMINAL_STATUSES:
+            status = "failed"
+        else:
+            status = "disc_group"
+        before = (item.get("pack_iso"), item.get("disc_group"), item.get("status"))
+        item.update(pack_iso=False, disc_group=True, status=status)
+        if before != (False, True, status):
+            item["last_changed"] = now()
+            save_state_locked()
+        return pending
+
+
+def fit_name_bytes(name: str, limit: int = DISC_NAME_MAX_BYTES) -> str:
+    """File names are limited to 255 bytes; Chinese takes 3 bytes a character."""
+    encoded = name.encode("utf-8")
+    if len(encoded) <= limit:
+        return name
+    return encoded[:limit].decode("utf-8", errors="ignore").rstrip(" .-")
+
+
+def _name_key(value: str) -> str:
+    return re.sub(r"[\s._-]+", "", value).casefold()
+
+
+def disc_task_label(source: Path, cfg: Optional[Dict]) -> str:
+    """Name of a task's ISO, without .iso.
+
+    A disc of a multi-disc folder is "<folder> - <disc path>", unless the disc folder's own
+    name already starts with the folder's name (Show.S01/Show.S01.D1.2160p...).
+    """
+    group = disc_group_root(source, cfg)
+    if group is None:
+        return source.stem if source.is_file() else source.name
+    rel_parts = Path(source).expanduser().resolve().relative_to(group).parts
+    season = RELEASE_SEASON_RE.search(group.name)
+    title_part = group.name[: season.end()] if season else group.name
+    if len(rel_parts) == 1 and _name_key(rel_parts[0]).startswith(_name_key(title_part)):
+        return fit_name_bytes(rel_parts[0])
+    return fit_name_bytes(" - ".join((group.name,) + rel_parts))
+
+
+def disc_volume_name(source: Path, cfg: Optional[Dict]) -> str:
+    """Disc label (at most 32 characters): the folder name cut short, then the disc path, so discs differ."""
+    group = disc_group_root(source, cfg)
+    if group is None:
+        return disc_task_label(source, cfg)
+    rel_parts = Path(source).expanduser().resolve().relative_to(group).parts
+    tail = safe_volume_id("_" + "_".join(rel_parts))[-20:]
+    head = safe_volume_id(group.name)[: max(0, 32 - len(tail))]
+    return (head + tail).upper()
 
 
 def find_disc_dir(path: Path) -> Optional[Path]:
@@ -4741,7 +5056,7 @@ def disc_structure_ready(path: Path) -> tuple[bool, str]:
     if not disc_dirs:
         return False, "未检测到 BDMV/VIDEO_TS 原盘结构"
     if len(disc_dirs) > 1:
-        return False, "检测到多个原盘目录，请将每张碟分别放入监控目录的独立影片文件夹"
+        return False, f"检测到多个原盘目录（{len(disc_dirs)} 张碟），会每张碟单独封成一个 ISO"
     disc_dir = disc_dirs[0]
     name = disc_dir.name.lower()
     if name == "bdmv":
@@ -4750,7 +5065,7 @@ def disc_structure_ready(path: Path) -> tuple[bool, str]:
         try:
             for child in disc_dir.iterdir():
                 lower_children[child.name.lower()] = child
-        except FileNotFoundError:
+        except OSError:
             return False, "BDMV 目录仍在创建中"
         for filename in BDMV_REQUIRED_FILES:
             child = lower_children.get(filename.lower())
@@ -4762,9 +5077,19 @@ def disc_structure_ready(path: Path) -> tuple[bool, str]:
                 missing.append(dirname)
         if missing:
             return False, f"BDMV 结构未完整，缺少 {', '.join(missing[:5])}"
+        try:
+            has_stream = any(entry.is_file() for entry in lower_children["stream"].rglob("*"))
+        except OSError:
+            return False, "STREAM 目录暂时无法读取"
+        if not has_stream:
+            return False, "BDMV/STREAM 目录为空，视频文件还没到"
         return True, "BDMV 结构完整"
     if name == "video_ts":
-        if not (disc_dir / "VIDEO_TS.IFO").is_file():
+        try:
+            has_ifo = any(child.name.lower() == "video_ts.ifo" and child.is_file() for child in disc_dir.iterdir())
+        except OSError:
+            return False, "VIDEO_TS 目录仍在创建中"
+        if not has_ifo:
             return False, "VIDEO_TS 结构未完整，缺少 VIDEO_TS.IFO"
         return True, "VIDEO_TS 结构完整"
     return False, "未知原盘结构"
@@ -4795,6 +5120,12 @@ def get_candidates(watch_dir: Path, output_dir: Path):
             continue
         if output_dir in resolved.parents or resolved == output_dir:
             continue
+        if child.is_dir():
+            roots = disc_group_roots(child)
+            if roots:
+                # A season or a multi-disc set: every disc is a task of its own.
+                yield from roots
+                continue
         if child.is_dir() or child.is_file():
             yield child
 
@@ -4806,9 +5137,10 @@ def enough_space(output_dir: Path, source_size: int, min_free_gb: float) -> bool
     return usage.free > required
 
 
-def iso_path_for(source: Path, output_dir: Path) -> Path:
-    base = safe_filename(source.name)
-    return output_dir / f"{base}.iso"
+def iso_path_for(source: Path, output_dir: Path, cfg: Optional[Dict] = None) -> Path:
+    if cfg is not None and disc_group_root(source, cfg) is not None:
+        return output_dir / f"{safe_filename(disc_task_label(source, cfg))}.iso"
+    return output_dir / f"{safe_filename(source.name)}.iso"
 
 
 RELEASE_VERSION_TOKEN_RE = re.compile(
@@ -4838,6 +5170,20 @@ def normalize_release_site(value: str) -> str:
     return re.sub(r"[\s/\\]+", "", str(value or "")).strip().casefold()
 
 
+RELEASE_SEASON_RE = re.compile(r"(?<![A-Za-z0-9])S(\d{1,3})(?:E(\d{1,4}))?(?![A-Za-z0-9])|(?<![A-Za-z0-9])Season[ ._-]?(\d{1,3})(?!\d)", flags=re.IGNORECASE)
+RELEASE_DISC_RE = re.compile(r"(?<![A-Za-z0-9])(?:Disc|Disk|D)[ ._-]?(\d{1,2})(?!\d)", flags=re.IGNORECASE)
+
+
+def release_part_key(name: str) -> str:
+    """Season, episode and disc numbers in a release name, e.g. "s1e3,d2"; empty for a film."""
+    parts = []
+    for match in RELEASE_SEASON_RE.finditer(name):
+        season = int(match.group(1) or match.group(3))
+        parts.append(f"s{season}e{int(match.group(2))}" if match.group(2) else f"s{season}")
+    parts.extend(f"d{int(match.group(1))}" for match in RELEASE_DISC_RE.finditer(name))
+    return ",".join(sorted(set(parts)))
+
+
 def parse_release_identity(value: str) -> Dict:
     """Parse the conservative identity used for automatic ISO replacement."""
     name = release_name_stem(value)
@@ -4864,7 +5210,9 @@ def parse_release_identity(value: str) -> Dict:
     site = site_match.group(1).strip() if site_match else ""
     site_key = normalize_release_site(site)
     title_key = media_identity_key(title, year)
-    identity_key = f"{title_key}|{site_key}" if title_key and site_key else ""
+    # The title stops before the season, so S02.V2 must not count as a new version of S01.V1.
+    part_key = release_part_key(name)
+    identity_key = f"{title_key}|{site_key}|{part_key}" if title_key and site_key else ""
     return {
         "name": name,
         "title": title,
@@ -4899,6 +5247,9 @@ def replacement_search_roots(cfg: Dict, output_dir: Path) -> list[Path]:
 
 def find_replacement_iso_candidates(source: Path, target: Path, cfg: Dict) -> list[Path]:
     """Find lower, explicitly versioned ISO files from the same site and film."""
+    if disc_group_root(source, cfg) is not None:
+        # One disc of a set: other discs share its name, so never remove anything automatically.
+        return []
     incoming = parse_release_identity(source.name)
     if incoming.get("version_status") != "versioned" or not incoming.get("identity_key"):
         return []
@@ -5019,7 +5370,11 @@ def update_active_progress(phase: str, target: Path, progress: Dict) -> None:
         active["target"] = str(target)
         active["progress"] = progress
         state["active"] = active
-        save_state_locked()
+        # Pages read progress from memory; disk only needs the phase for restart recovery.
+        moment = time.perf_counter()
+        if phase != _active_progress_saved["phase"] or moment - _active_progress_saved["at"] >= ACTIVE_PROGRESS_SAVE_SECONDS:
+            _active_progress_saved.update(phase=phase, at=moment)
+            save_state_locked()
 
 
 def mark_active_status(status: str, target: Path, phase: Optional[str] = None) -> None:
@@ -5080,12 +5435,12 @@ def stop_worker_subprocesses() -> None:
             pass
 
 
-def run_iso(source: Path, target: Path, source_size: int) -> subprocess.CompletedProcess:
+def run_iso(source: Path, target: Path, source_size: int, volume_name: str = "") -> subprocess.CompletedProcess:
     disc_dirs = find_disc_dirs(source)
     if len(disc_dirs) > 1:
         raise ValueError("检测到多个原盘目录，拒绝合并封装")
     pack_root = disc_dirs[0].parent if disc_dirs else source
-    volid = safe_volume_id(source.stem if source.is_file() else source.name)[:32].upper() or "DISC"
+    volid = safe_volume_id(volume_name or (source.stem if source.is_file() else source.name))[:32].upper().strip(" .") or "DISC"
     # genisoimage supports UDF, which is important for Blu-ray folders and files over 4 GB.
     cmd = [
         "genisoimage",
@@ -5170,6 +5525,20 @@ def run_iso(source: Path, target: Path, source_size: int) -> subprocess.Complete
     completed = subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
     completed.cancelled = cancelled
     return completed
+
+
+ISO_MIN_SIZE_RATIO = 0.98
+
+
+def iso_size_problem(iso: Path, expected_size: int) -> str:
+    """An ISO holds every source file plus file-system overhead, so it is never much smaller than the source."""
+    try:
+        size = iso.stat().st_size
+    except OSError:
+        return "ISO 文件不存在"
+    if expected_size > 0 and size < int(expected_size * ISO_MIN_SIZE_RATIO):
+        return f"ISO 比原盘目录小（{format_size(size)} < {format_size(expected_size)}），可能有文件没封进去"
+    return ""
 
 
 def validate_iso(target: Path) -> bool:
@@ -5373,7 +5742,7 @@ def classify_existing_output_iso(target: Path, source_size: int) -> tuple[str, s
         return "unknown", f"读取文件大小失败: {exc}"
     if output_size <= 0:
         return "incomplete", "文件大小为 0"
-    if source_size > 0 and output_size < int(source_size * 0.95):
+    if source_size > 0 and output_size < int(source_size * ISO_MIN_SIZE_RATIO):
         return "incomplete", f"文件大小明显小于源目录: {output_size} < {source_size}"
     try:
         if validate_iso(target):
@@ -5490,12 +5859,12 @@ def record_pack_failure(source: Path, error: str, failure_code: str = "pack_fail
         save_state_locked()
 
 
-def record_verify_failure(source: Path) -> None:
+def record_verify_failure(source: Path, reason: str = "xorriso 校验失败") -> None:
     with lock:
         state["active"] = None
         item = state["items"].setdefault(str(source), {})
         item["status"] = "verify_failed"
-        set_failure(item, "verify_failed", "xorriso 校验失败")
+        set_failure(item, "verify_failed", reason)
         item["pack_finished_at"] = now()
         item["finished_at"] = now()
         item["last_changed"] = now()
@@ -5566,11 +5935,16 @@ def delete_source_if_configured(source: Path, cfg: Dict, source_guard: Optional[
             return None
         if source_guard is not None and not source_guard_matches(source, source_guard):
             return "源目录在封装后发生变化，已保留源目录"
+        group = disc_group_root(source, cfg)
         if source.is_dir():
             shutil.rmtree(source)
         else:
             source.unlink()
         log(f"已删除源文件: {source}")
+        if group is not None and group.is_dir() and not find_disc_roots(group):
+            # Last disc of the set: remove the folder too, as a single-disc folder is removed whole.
+            shutil.rmtree(group)
+            log(f"多碟文件夹里的碟都已处理完，删除文件夹: {group}")
         return None
     except Exception as exc:
         log(f"删除源文件失败 {source}: {exc}")
@@ -5752,7 +6126,7 @@ def _process_item(source: Path, cfg: Dict, ignore_cd2_tasks: bool = False) -> No
         mark_source_waiting(source, "receiving", "原盘目录为空或仍在接收中", source_size)
         return
 
-    target = iso_path_for(source, output_dir)
+    target = iso_path_for(source, output_dir, cfg)
     source_guard = capture_source_guard(source)
     reuse_existing_iso = False
     if target.exists():
@@ -5818,7 +6192,10 @@ def _process_item(source: Path, cfg: Dict, ignore_cd2_tasks: bool = False) -> No
         if not reuse_existing_iso:
             if partial.exists():
                 partial.unlink()
-            result = run_iso(source, partial, pack_size)
+            if disc_group_root(source, cfg) is not None:
+                result = run_iso(source, partial, pack_size, disc_volume_name(source, cfg))
+            else:
+                result = run_iso(source, partial, pack_size)
             if result.returncode != 0:
                 error = result.stderr.strip()[-1000:] or "genisoimage 返回非 0"
                 log(f"生成失败 {source}: {error}")
@@ -5833,23 +6210,30 @@ def _process_item(source: Path, cfg: Dict, ignore_cd2_tasks: bool = False) -> No
                 )
                 return
 
-            update_active_progress("finalize", target, {
-                "percent": 100.0,
-                "current": target.stat().st_size if target.exists() else partial.stat().st_size if partial.exists() else source_size,
-                "total": source_size,
-                "stage_text": "ISO 写入完成，正在移动到最终输出文件",
-            })
-            partial.replace(target)
+            # Check the .partial file first: an ISO that fails is never left under its final name,
+            # where the next run would take it for someone else's file.
             update_active_progress("verify", target, {
                 "percent": 100.0,
-                "current": target.stat().st_size if target.exists() else source_size,
+                "current": partial.stat().st_size if partial.exists() else source_size,
                 "total": source_size,
                 "stage_text": "ISO 已生成，正在进行结构校验",
             })
-            if not validate_iso(target):
-                log(f"ISO 验证失败，保留源文件: {target}")
-                record_verify_failure(source)
+            problem = iso_size_problem(partial, pack_size) or ("" if validate_iso(partial) else "xorriso 校验失败")
+            if problem:
+                log(f"ISO 验证失败，保留源文件: {target}（{problem}）")
+                try:
+                    partial.unlink()
+                except FileNotFoundError:
+                    pass
+                record_verify_failure(source, problem)
                 return
+            update_active_progress("finalize", target, {
+                "percent": 100.0,
+                "current": partial.stat().st_size if partial.exists() else source_size,
+                "total": source_size,
+                "stage_text": "ISO 校验通过，正在移动到最终输出文件",
+            })
+            partial.replace(target)
 
         if not source_guard_matches(source, source_guard):
             record_pack_failure(source, "源目录在封装期间发生变化，已保留源目录和 ISO，请稳定后人工核对", "source_changed")
@@ -5962,14 +6346,19 @@ def scan_once(cfg: Dict) -> None:
     current = set()
     with lock:
         state["last_scan"] = now()
-        save_state_locked()
 
     upload_map, cd2_status = fetch_cd2_uploads(cfg)
     check_waiting_cd2_uploads(cfg, upload_map, cd2_status)
     reconcile_cd2_auto_pull_claims(cfg, cd2_status)
     maybe_auto_pull_cd2_candidate(cfg, cd2_status)
+    group_pulls: Dict[str, Optional[Dict]] = {}
     for candidate in get_candidates(watch_dir, output_dir):
         key = str(candidate.resolve())
+        group = disc_group_root(candidate, cfg)
+        group_key = str(group) if group is not None else ""
+        if group is not None and group_key not in group_pulls:
+            group_pulls[group_key] = track_disc_group(group, cd2_status)
+            current.add(group_key)
         with lock:
             if state.get("items", {}).get(key, {}).get("status") == "waiting_upload_window":
                 continue
@@ -5980,17 +6369,19 @@ def scan_once(cfg: Dict) -> None:
                 save_state_locked()
             continue
         current.add(key)
-        size = size_of(candidate)
-        signature = tree_signature(candidate)
-        partial = has_partial_files(candidate)
+        size, signature, partial = scan_source_tree(candidate)
         with lock:
             item = state["items"].setdefault(key, {"first_seen": now(), "status": "watching"})
             item["pack_iso"] = True
+            if group is not None and item.get("disc_group_root") != group_key:
+                item["disc_group_root"] = group_key
+                item["display_name"] = disc_task_label(candidate, cfg)
             active_statuses = {"running", "transferring", "refreshing_cd2_dir"}
             if item.get("status") in TERMINAL_STATUSES | active_statuses | {"waiting_cd2_upload"}:
-                item.setdefault("last_size", size)
-                item["partial_files"] = partial
-                save_state_locked()
+                if "last_size" not in item or item.get("partial_files") != partial:
+                    item.setdefault("last_size", size)
+                    item["partial_files"] = partial
+                    save_state_locked()
                 continue
             last_size = item.get("last_size")
             last_signature = item.get("tree_signature")
@@ -6000,12 +6391,17 @@ def scan_once(cfg: Dict) -> None:
                 wait_status = "waiting_cd2_pull"
                 wait_reason = pending_task.get("human") or "等待 CD2 拉取完成"
             else:
-                wait_status, wait_reason, pending_task = source_readiness_blocker(candidate, size, cd2_status, cfg)
+                wait_status, wait_reason, pending_task = source_readiness_blocker(candidate, size, cd2_status, cfg, known_partial=partial)
             if not wait_status:
                 pending_task = cd2_recorded_pull_pending(item, cd2_status)
                 if pending_task:
                     wait_status = "waiting_cd2_pull"
                     wait_reason = pending_task.get("human") or "等待 CD2 拉取完成"
+            if not wait_status and group_pulls.get(group_key):
+                # The whole season is pulled as one folder: a disc that looks complete may still be mid-copy.
+                pending_task = group_pulls[group_key]
+                wait_status = "waiting_cd2_pull"
+                wait_reason = pending_task.get("human") or "等待整个文件夹的 CD2 拉取完成"
             if wait_status:
                 item["last_size"] = max(0, size)
                 item["tree_signature"] = signature
@@ -6173,7 +6569,9 @@ def ui_state_context(cfg: Optional[Dict] = None) -> Dict:
     }
 
 
-def item_display_name(source: str) -> str:
+def item_display_name(source: str, item: Optional[Dict] = None) -> str:
+    if (item or {}).get("display_name"):
+        return str(item["display_name"])
     text = str(source or "").strip().rstrip("/\\")
     if not text:
         return "未命名任务"
@@ -6632,7 +7030,7 @@ def local_media_cards(history_items, limit: int = 8, cfg: Optional[Dict] = None)
         status = (item or {}).get("status")
         if status not in {"done", "transfer_done", "failed", "verify_failed", "transfer_failed"}:
             continue
-        name = item_display_name(source)
+        name = item_display_name(source, item)
         size_value = (item or {}).get("last_size") or (item or {}).get("size") or 0
         # 检测是否有杜比视界
         upper_text = f"{name} {source}".upper()
@@ -7347,7 +7745,7 @@ def first_failed_job(history_items) -> Optional[Dict]:
         if (item or {}).get("status") in {"failed", "verify_failed", "transfer_failed"}:
             failure_code = (item or {}).get("failure_code")
             return {
-                "name": item_display_name(source),
+                "name": item_display_name(source, item),
                 "path": source,
                 "stage": (item or {}).get("failure_label") or status_label((item or {}).get("status")),
                 "error_msg": (item or {}).get("error") or (item or {}).get("last_error") or "-",
@@ -7364,7 +7762,7 @@ def cleanup_interrupted_output_partials(cfg: Dict) -> int:
     output_dir = Path(cfg["output_dir"]).expanduser()
     removed = 0
     try:
-        partials = list(output_dir.glob("*.iso.partial"))
+        partials = list(output_dir.glob("*.iso.partial")) + list(output_dir.glob("*.iso.partial.stderr"))
     except Exception as exc:
         log(f"扫描输出目录临时ISO失败: {exc}")
         return 0
@@ -7513,7 +7911,7 @@ def process_web_request():
         current_session = app.session_interface.open_session(app, request)
         if auth_enabled(cfg):
             if not auth_password_set(cfg):
-                return unauthorized_response("请先设置登录密码")
+                return unauthorized_response("登录密码尚未生成，请稍后刷新")
             if not current_session or not current_session.get("logged_in"):
                 return unauthorized_response()
         if request.path == "/api/status":
@@ -7536,7 +7934,9 @@ def process_web_request():
     try:
         result = worker.call(
             method=request.method, path=request.full_path if request.query_string else request.path,
-            headers=list(request.headers), body=request.get_data(), base_url=request.host_url,
+            headers=[(name, value) for name, value in request.headers if name.lower() != CLIENT_ADDR_HEADER.lower()]
+            + [(CLIENT_ADDR_HEADER, request.remote_addr or "")],
+            body=request.get_data(), base_url=request.host_url,
         )
         return Response(result["body"], status=result["status"], headers=result["headers"])
     except WorkerBusy as exc:
@@ -7583,18 +7983,25 @@ def add_no_cache_headers(response):
     return response
 
 
+def is_static_request() -> bool:
+    # Stylesheet and scripts hold no data; the login page needs them before anyone logs in.
+    return request.endpoint == "static"
+
+
 @app.before_request
 def before_request():
     if not _worker_process_child and (_process_worker is not None or env_flag_enabled("ISO_PACKER_PROCESS_WORKER")):
+        if is_static_request():
+            return None
         return process_web_request()
     start_worker_once()
     cfg = load_config()
     if not auth_enabled(cfg):
         return None
-    if request.path in {"/login", "/healthz", "/favicon.ico"}:
+    if request.path in {"/login", "/healthz", "/favicon.ico"} or is_static_request():
         return None
     if not auth_password_set(cfg):
-        return None if request.path == "/login" else unauthorized_response("请先设置登录密码")
+        return unauthorized_response("登录密码尚未生成，请稍后刷新")
     if is_logged_in():
         return None
     return unauthorized_response()
@@ -7614,37 +8021,30 @@ def favicon():
 def login():
     cfg = load_config()
     set_app_secret(cfg)
-    has_password = auth_password_set(cfg)
     error = ""
+    status_code = 200
     next_path = safe_next_path(request.values.get("next"))
     if request.method == "POST":
         password = (request.form.get("web_password") or "").strip()
-        confirm = (request.form.get("web_password_confirm") or "").strip()
-        if not has_password:
-            if not password:
-                error = "请先设置密码"
-            elif password != confirm:
-                error = "两次密码不一致"
-            else:
-                update_password(cfg, password)
-                session["logged_in"] = True
-                session["login_at"] = now()
-                session["login_user"] = "admin"
-                return redirect(next_path)
+        client = request_client_addr()
+        wait_minutes = login_locked_minutes(client)
+        if wait_minutes:
+            error, status_code = f"密码错误次数过多，请 {wait_minutes} 分钟后再试", 429
+        elif verify_login_password(cfg, password):
+            clear_login_failures(client)
+            session["logged_in"] = True
+            session["login_at"] = now()
+            session["login_user"] = "admin"
+            return redirect(next_path)
         else:
-            if verify_login_password(cfg, password):
-                session["logged_in"] = True
-                session["login_at"] = now()
-                session["login_user"] = "admin"
-                return redirect(next_path)
+            record_login_failure(client)
             error = "密码不正确"
     return render_template(
         "login.html",
-        first_setup=not has_password,
         message=error,
         next_path=next_path,
-        login_hint="首次进入请先设置 Web 密码" if not has_password else "输入 Web 密码后继续",
-    )
+        first_login=initial_password_path().exists(),
+    ), status_code
 
 
 @app.route("/logout")
@@ -7790,6 +8190,7 @@ def settings():
         cfg["web_password_hash"] = generate_password_hash(new_password)
         if not cfg.get("web_secret_key"):
             cfg["web_secret_key"] = secrets.token_urlsafe(32)
+        remove_initial_password_file()
     new_cd2_password = (request.form.get("cd2_api_password") or "").strip()
     if new_cd2_password:
         cfg["cd2_api_password"] = new_cd2_password
@@ -7948,10 +8349,18 @@ def rerun_item():
         watch_dir = Path(cfg["watch_dir"]).expanduser().resolve()
     except Exception as exc:
         return jsonify({"ok": False, "message": f"\u6e90\u8def\u5f84\u65e0\u6548: {exc}"}), 400
-    if source.parent != watch_dir:
+    group = disc_group_root(source, cfg)
+    if group is not None:
+        if source not in [root.resolve() for root in disc_group_roots(group)]:
+            return jsonify({"ok": False, "message": "只能手动封装监控目录下的影片文件夹，或多碟文件夹里的单张碟"}), 400
+    elif source.parent != watch_dir:
         return jsonify({"ok": False, "message": "\u53ea\u80fd\u624b\u52a8\u5c01\u88c5\u76d1\u63a7\u76ee\u5f55\u4e0b\u7684\u5355\u4e2a\u4efb\u52a1"}), 400
     if not source.exists():
         return jsonify({"ok": False, "message": "\u6e90\u8def\u5f84\u4e0d\u5b58\u5728"}), 404
+    if group is None and source.is_dir():
+        discs = disc_group_roots(source)
+        if discs:
+            return jsonify({"ok": False, "message": f"这个文件夹里有 {len(discs)} 张碟，每张碟单独封成一个 ISO：自动封装会依次处理，也可以在封装中心对单张碟重试"}), 400
     pack_iso, pack_reason = should_pack_iso(source)
     if not pack_iso:
         return jsonify({"ok": False, "message": f"\u8be5\u8def\u5f84\u4e0d\u9700\u8981\u5c01\u88c5: {pack_reason}"}), 400
@@ -7974,6 +8383,9 @@ def rerun_item():
             "manual_requested_at": now(),
             "manual_force_cd2": force_cd2,
         })
+        if group is not None:
+            item["disc_group_root"] = str(group)
+            item["display_name"] = disc_task_label(source, cfg)
         if force_cd2:
             item["manual_force_reason"] = "忽略 CD2 下载/复制队列门禁"
         else:
@@ -8327,7 +8739,9 @@ if __name__ == "__main__":
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, shutdown_processes)
+    from waitress import serve
+
     try:
-        app.run(host=os.getenv("ISO_PACKER_BIND_HOST", "0.0.0.0").strip() or "0.0.0.0", port=15865, threaded=True)
+        serve(app, host=os.getenv("ISO_PACKER_BIND_HOST", "0.0.0.0").strip() or "0.0.0.0", port=15865, threads=8)
     finally:
         runtime.close()

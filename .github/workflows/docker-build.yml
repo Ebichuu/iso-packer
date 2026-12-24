@@ -45,6 +45,12 @@ jobs:
           for file in static/js/*.js; do node --check "$file"; done
           node --test scripts/test_*.cjs
 
+      - name: Check page stylesheet matches templates
+        working-directory: v2.0/iso-packer
+        run: |
+          sh scripts/build_css.sh /tmp/app.css
+          cmp -s /tmp/app.css static/css/app.css || { echo "static/css/app.css 和模板里用到的样式不一致：在 v2.0/iso-packer 目录运行 sh scripts/build_css.sh 重新生成后一起提交"; exit 1; }
+
       - name: Validate deployment configuration
         run: docker compose -f v2.0/docker-compose.yml config --quiet
 
